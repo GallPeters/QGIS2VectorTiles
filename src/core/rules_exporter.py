@@ -161,6 +161,7 @@ from ..utils.zoom_levels import ZoomLevels
 from .base_layer_cache import BaseLayerCache
 from .ddp_fetcher import COLOR_RAW_EXPRESSIONS, DataDefinedPropertiesFetcher
 from .live_sql import LiveLayer
+from .label_placer import PLACE_FID_FIELD
 from .html_label import MAX_SLOTS, BaseFormat, RichFields, mixed_shaping, plain_text, runs_of, slot_values
 # Registers the q2vt_* expression functions the rules' geometry generators call.
 from . import symbol_geometry  # noqa: F401  pylint: disable=unused-import
@@ -359,39 +360,52 @@ def base_tolerance(max_zoom) -> float:
     return 0.25 * _M_PER_PX_Z0 / 2 ** (max(zoom, 0) + 1)
 
 
-# An expression's tokens: string literals, quoted names, eval(@variable),
-# @variable.
+# An expression's tokens: eval() of a string literal, string literals,
+# quoted names, eval(@variable), @variable.
 _VARIABLE_TOKENS = re.compile(
-    r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|eval\s*\(\s*@(\w+)\s*\)|@(\w+)", re.IGNORECASE)
+    r"eval\s*\(\s*('(?:[^']|'')*')\s*\)|'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|eval\s*\(\s*@(\w+)\s*\)|@(\w+)",
+    re.IGNORECASE)
 
 
-def inline_variables(expression: str, variables: Dict[str, Any], depth: int = 0) -> str:
+def inline_variables(expression: str, variables: Dict[str, Any], depth: int = 0,
+                     shadowed: frozenset = frozenset()) -> str:
     """``expression`` with the global and project variables it reads
     written in: eval(@name) of a variable holding a valid expression
     becomes that expression (eval() evaluates it on the feature alike),
-    @name its value as a literal. A variable an expression may define
-    itself (with_variable('name', ...), its name as a text literal) is left
-    alone, as is any expression that doesn't parse afterwards."""
-    if not isinstance(expression, str) or "@" not in expression or depth > 4:
+    as does eval('text') of a text literal holding one, @name its value as
+    a literal. A variable an expression may define itself
+    (with_variable('name', ...), its name as a text literal) is left
+    alone, there and in what it evaluates (``shadowed``: the names the
+    enclosing expressions may define), as is any expression that doesn't
+    parse afterwards."""
+    if not isinstance(expression, str) or depth > 4 or (
+            "@" not in expression and "eval" not in expression.lower()):
         return expression
-    local = {match.group(0)[1:-1] for match in _VARIABLE_TOKENS.finditer(expression)
-             if match.group(0).startswith("'")}
+    local = shadowed | {match.group(0)[1:-1] for match in _VARIABLE_TOKENS.finditer(expression)
+                        if match.group(0).startswith("'")}
     changed = False
 
     def sub(match):
         nonlocal changed
         token = match.group(0)
+        if match.group(1):
+            # eval('text'): the text, an expression, in its place.
+            inner = match.group(1)[1:-1].replace("''", "'")
+            if not inner.strip() or QgsExpression(inner).hasParserError():
+                return token
+            changed = True
+            return f"({inline_variables(inner, variables, depth + 1, local)})"
         if token.startswith(("'", '"')):
             return token
-        name = match.group(1) or match.group(2)
+        name = match.group(2) or match.group(3)
         if name not in variables or name in local:
             return token
         value = variables[name]
-        if match.group(1):
+        if match.group(2):
             if not isinstance(value, str) or QgsExpression(value).hasParserError():
                 return token
             changed = True
-            return f"({inline_variables(value, variables, depth + 1)})"
+            return f"({inline_variables(value, variables, depth + 1, local)})"
         changed = True
         return QgsExpression.quotedValue(value)
 
@@ -1052,8 +1066,8 @@ class _SqliteCompiler:
     as they go (int, real, str, bool, null): field references and
     literals; AND, OR, NOT; comparisons of numbers, = and <> of texts;
     IS [NOT]; IN lists; + - * of numbers, / (as real), % of integers;
-    || of texts and integers; CASE WHEN; coalesce(), if(), upper(),
-    lower(), abs(), round(x, n). Text compares byte-wise and case-sensitively in both;
+    || of texts and integers; CASE WHEN; coalesce(), if(), upper() and
+    lower() of ASCII literals, abs(), round(x, n). Text compares byte-wise and case-sensitively in both;
     NULL propagates alike, a field the layer lacks being NULL. Anything
     else raises _NotCompilable.
     """
@@ -1230,7 +1244,11 @@ class _SqliteCompiler:
             return f"REPLACE({args[0][0]}, {args[1][0]}, {args[2][0]})", self._STR
         if name == "coalesce" and args:
             return f"COALESCE({', '.join(s for s, _ in args)})", self._common(kinds, node)
-        if name in ("upper", "lower") and len(args) == 1 and kinds[0] in (self._STR, self._NULL):
+        if (name in ("upper", "lower") and len(args) == 1 and kinds[0] in (self._STR, self._NULL)
+                and arg_nodes[0].nodeType() == self._Node.ntLiteral
+                and (arg_nodes[0].value() is None or str(arg_nodes[0].value()).isascii())):
+            # SQLite changes the case of ASCII letters only (QGIS: of every
+            # letter), so only of an ASCII literal; of a field, QGIS does it.
             return f"{name.upper()}({args[0][0]})", self._STR
         if name == "abs" and len(args) == 1 and kinds[0] in (self._INT, self._REAL, self._NULL):
             return f"ABS({args[0][0]})", kinds[0]
@@ -1477,6 +1495,9 @@ class RulesExporter:
                 continue
             entry.fields = self._add_label_expression_field(
                 entry.primary, self._create_expression_fields(entry.flat_rules))
+            if self._placed_outside(entry.primary):
+                # QGIS places its labels (label_placer): matched to its rows by feature.
+                entry.fields.append((6, f'"{_FIELD_PREFIX}_orig_id"', PLACE_FID_FIELD))
             label_entries.append(entry)
         self._plan_bands(label_entries)
         for entry in label_entries:
@@ -1693,6 +1714,17 @@ class RulesExporter:
                 group.members.append(member)
                 return group, member
         return None, None
+
+    @staticmethod
+    def _placed_outside(label: FlattenedRule) -> bool:
+        """Whether QGIS places this polygon label rule's labels outside their
+        polygons (TextPropertyExtractor.outside_polygon_placed): not a live
+        (PostGIS) layer's, whose live tiles have no places."""
+        # pylint: disable=import-outside-toplevel
+        from .maplibre_converter import TextPropertyExtractor
+        settings = label.rule.settings()
+        return (settings is not None and label.layer.providerType() != "postgres"
+                and TextPropertyExtractor.outside_polygon_placed(settings, label.layer.geometryType()))
 
     def _attach_label(
         self,
@@ -2290,7 +2322,7 @@ class RulesExporter:
         )
         vrt_path = f"{temp_path}.vrt"
         try:
-            with open(vrt_path, "w", encoding="utf-8") as f:
+            with open(vrt_path, "w", encoding="utf-8", newline="") as f:  # Line breaks in SQL text kept as written.
                 f.write(
                     f'<OGRVRTDataSource><OGRVRTLayer name="{xml_escape(layer_name)}">'
                     f"<SrcDataSource>{xml_escape(path)}</SrcDataSource>"
@@ -3083,7 +3115,7 @@ class RulesExporter:
             layers += (f'<OGRVRTLayer name="p{i}"><SrcDataSource>{xml_escape(part)}</SrcDataSource>'
                        f"<SrcLayer>{xml_escape(layer_name)}</SrcLayer></OGRVRTLayer>")
         try:
-            with open(vrt_path, "w", encoding="utf-8") as f:
+            with open(vrt_path, "w", encoding="utf-8", newline="") as f:  # Line breaks in SQL text kept as written.
                 f.write(f'<OGRVRTDataSource><OGRVRTUnionLayer name="{xml_escape(name)}">'
                         f"<FieldStrategy>FirstLayer</FieldStrategy>{layers}"
                         "</OGRVRTUnionLayer></OGRVRTDataSource>")
@@ -3435,7 +3467,7 @@ class RulesExporter:
         bbox = [e.xMinimum(), e.yMinimum(), e.xMaximum(), e.yMaximum()]
         completed = False
         try:
-            with open(vrt_path, "w", encoding="utf-8") as f:
+            with open(vrt_path, "w", encoding="utf-8", newline="") as f:  # Line breaks in SQL text kept as written.
                 if dialect == "SQLITE":
                     # One statement, one layer (see _sqlite_job).
                     f.write(f'<OGRVRTDataSource><OGRVRTLayer name="{xml_escape(name)}">{layers[0]}'
@@ -4309,7 +4341,7 @@ class RulesExporter:
             + "ORDER BY MIN(ROWID)"  # nosec B608
         )
         try:
-            with open(vrt_path, "w", encoding="utf-8") as f:
+            with open(vrt_path, "w", encoding="utf-8", newline="") as f:  # Line breaks in SQL text kept as written.
                 f.write(
                     f'<OGRVRTDataSource><OGRVRTLayer name="{xml_escape(layer_name)}">'
                     f"<SrcDataSource>{xml_escape(path)}</SrcDataSource>"

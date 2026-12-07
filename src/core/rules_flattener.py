@@ -11,6 +11,7 @@ Depends on: config, zoom_levels, flattened_rule
 
 import json
 import math
+import re
 from typing import List, Optional, Union
 
 from qgis.core import (
@@ -25,6 +26,7 @@ from qgis.core import (
     QgsGraduatedSymbolRenderer,
     QgsCategorizedSymbolRenderer,
     QgsReadWriteContext,
+    QgsExpressionContextUtils,
     QgsRenderContext,
     QgsExpression,
     QgsExpressionContext,
@@ -42,6 +44,9 @@ from qgis.core import (
     QgsSimpleMarkerSymbolLayer,
     QgsGradientColorRamp,
     QgsSymbolBufferSettings,
+    QgsFeatureRenderer,
+    QgsAbstractVectorLayerLabeling,
+    QgsUnitTypes,
     )
 from qgis.PyQt.QtCore import QPointF
 
@@ -63,6 +68,102 @@ from .label_placer import SINGLE_LABELING, mark_rule
 # EPSG:3857 metres a screen millimetre covers at web zoom 0 (MapLibre's
 # 512-pixel tiles of the world, 96 pixels an inch, as the style sizes them).
 _METRES_PER_MM_AT_ZOOM_0 = 96 / 25.4 * 40075016.68557849 / 512
+
+
+# QGIS's map scale at zoom 0 of its vector tile zoom levels (@zoom_level,
+# @vector_tile_zoom): measured, @vector_tile_zoom = log2(this / @map_scale)
+# and @zoom_level its rounded value, whatever the project's CRS.
+_VECTOR_TILE_Z0_SCALE = 279541132.0143589
+# Map variables that follow from the scale, written in @map_scale, which
+# each zoom level resolves (see _split_by_scale_expressions).
+_SCALE_VARIABLES = {
+    "vector_tile_zoom": f"log(2, {_VECTOR_TILE_Z0_SCALE!r} / @map_scale)",
+    "zoom_level": f"round(log(2, {_VECTOR_TILE_Z0_SCALE!r} / @map_scale))",
+}
+# Any map variable a rule reads (@map_scale is resolved per zoom level).
+_MAP_VARIABLE = re.compile(r"@((?:map|zoom|vector_tile)_\w+|zoom_level|vector_tile_zoom)\b")
+
+
+def map_variable_values(project: QgsProject) -> dict:
+    """The map variables an export resolves, by name: those following from
+    the scale as @map_scale expressions, and those constant for the
+    project's map (its CRS, units and no rotation), as literals."""
+    crs = project.crs()
+    values = dict(_SCALE_VARIABLES)
+    values.update({
+        "map_rotation": "0",
+        "map_id": QgsExpression.quotedValue("canvas"),
+        "map_crs": QgsExpression.quotedValue(crs.authid()),
+        "map_crs_description": QgsExpression.quotedValue(crs.description()),
+        "map_crs_acronym": QgsExpression.quotedValue(crs.projectionAcronym()),
+        "map_crs_ellipsoid": QgsExpression.quotedValue(crs.ellipsoidAcronym()),
+        "map_crs_proj4": QgsExpression.quotedValue(crs.toProj()),
+        "map_crs_wkt": QgsExpression.quotedValue(crs.toWkt()),
+        "map_units": QgsExpression.quotedValue(QgsUnitTypes.toString(crs.mapUnits())),
+    })
+    return values
+
+
+# An expression's tokens that may hold map variables: eval('text') (its
+# text an expression), other text literals and quoted names (left alone),
+# and @name.
+_MAP_TOKENS = re.compile(
+    r"""((?i:eval)\s*\(\s*)('(?:[^']|'')*')|'(?:[^']|'')*'|"(?:[^"]|"")*"|"""
+    + _MAP_VARIABLE.pattern)
+
+
+def resolve_map_variables(text: str, values: dict, unresolved: set = None) -> str:
+    """``text`` (an expression, or any text of a rule system's XML) with
+    the map variables of ``values`` written in, also in the expression of
+    an eval('...'); the names of other map variables it reads, which have
+    no map to read during the export, are added to ``unresolved``. Text
+    literals and quoted names are left alone."""
+    if unresolved is None:
+        unresolved = set()
+
+    def sub(match):
+        if match.group(2):  # eval('text')
+            inner = match.group(2)[1:-1].replace("''", "'")
+            done = resolve_map_variables(inner, values, unresolved)
+            return match.group(0) if done == inner else f"{match.group(1)}'{done.replace(chr(39), chr(39) * 2)}'"
+        name = match.group(3)
+        if not name or name == "map_scale":
+            return match.group(0)
+        if name in values:
+            return f"({values[name]})"
+        unresolved.add(name)
+        return match.group(0)
+
+    return _MAP_TOKENS.sub(sub, text)
+
+
+def _resolve_in_element(element, values: dict, unresolved: set) -> bool:
+    """Resolve map variables in an XML element's attributes and texts, and
+    its children's; whether any changed."""
+    changed = False
+    attributes = element.attributes()
+    for i in range(attributes.count()):
+        attribute = attributes.item(i).toAttr()
+        value = attribute.value()
+        if "@" in value:
+            done = resolve_map_variables(value, values, unresolved)
+            if done != value:
+                attribute.setValue(done)
+                changed = True
+    child = element.firstChild()
+    while not child.isNull():
+        if child.isElement():
+            changed = _resolve_in_element(child.toElement(), values, unresolved) or changed
+        elif child.isText() or child.isCDATASection():
+            data = child.toCharacterData()
+            value = data.data()
+            if "@" in value:
+                done = resolve_map_variables(value, values, unresolved)
+                if done != value:
+                    data.setData(done)
+                    changed = True
+        child = child.nextSibling()
+    return changed
 
 
 class RulesFlattener:
@@ -182,6 +283,7 @@ class RulesFlattener:
             rule_system = self._get_or_convert_rule_system(layer, rule_type)
             if not rule_system:
                 continue
+            rule_system = self._with_map_variables(rule_system, rule_type, layer)
             # rule_system is a converted clone; it is NOT set on the layer.
             # Doing so changed the user's project styling and, from the
             # processing thread, flooded the GUI with legend refreshes.
@@ -193,6 +295,47 @@ class RulesFlattener:
                 # because FlattenedRule.set_attr formats as 2 digits.
                 self._unique_counter = 0
                 self._flatten_rule(layer, layer_idx, root_rule, rule_type, 0, 0)
+
+    def _with_map_variables(self, rule_system, rule_type: int, layer: QgsVectorLayer):
+        """The rule system with the map variables it reads written in
+        (map_variable_values): @zoom_level and @vector_tile_zoom as
+        @map_scale expressions, so each zoom level gets its own value as
+        with @map_scale, and the map's CRS, units and rotation. Other map
+        variables (@map_extent...) have no map to read: a warning names
+        them. The system is rebuilt from its XML only when it reads any."""
+        if not hasattr(self, "_map_values"):
+            self._map_values = map_variable_values(QgsProject.instance())
+        context = QgsReadWriteContext()
+        document = QDomDocument()
+        document.appendChild(rule_system.save(document, context))
+        if not _MAP_VARIABLE.search(document.toString().replace("@map_scale", "")):
+            return rule_system
+        unresolved: set = set()
+        changed = _resolve_in_element(document.documentElement(), self._map_values, unresolved)
+        unresolved -= set(QgsExpressionContextUtils.projectScope(QgsProject.instance()).variableNames())
+        unresolved -= set(QgsExpressionContextUtils.globalScope().variableNames())
+        unresolved -= set(QgsExpressionContextUtils.layerScope(layer).variableNames())
+        if unresolved and self.feedback is not None:
+            self.feedback.pushWarning(
+                f'The {self.RULE_TYPES[rule_type]} of "{layer.name()}" reads '
+                f'{", ".join("@" + name for name in sorted(unresolved))}, which has no value '
+                "in the web map (only the scale, the zoom level and the map's CRS, units "
+                "and rotation are known during the export).")
+        if not changed:
+            return rule_system
+        element = document.documentElement()
+        try:
+            if rule_type == 0:
+                result = QgsFeatureRenderer.load(element, context)
+            else:
+                result = QgsAbstractVectorLayerLabeling.create(element, context)
+        except (RuntimeError, TypeError):
+            result = None
+        if result is None and self.feedback is not None:
+            self.feedback.pushWarning(
+                f'The map variables in the {self.RULE_TYPES[rule_type]} of "{layer.name()}" '
+                "could not be written in: they are left as they are.")
+        return result if result is not None else rule_system
 
     def _get_or_convert_rule_system(self, layer: QgsVectorLayer, rule_type: int):
         """Return the layer's rule system, converting from single/graduated/categorized if needed."""

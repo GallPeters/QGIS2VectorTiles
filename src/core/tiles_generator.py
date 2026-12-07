@@ -45,6 +45,7 @@ from qgis.core import QgsVectorLayer, QgsProcessingFeedback, QgsProcessingUtils
 from .pmtiles_writer import mbtiles_to_pmtiles
 from ..utils.gdal_tools import gdal_tool, gdal_tool_env
 from ..utils.flattened_rule import (
+    keeps_line_direction,
     CLUSTER_SIZE_FIELD, DISPLACEMENT_ANCHOR_FIELD, DISPLACEMENT_RADIUS_FIELD, GROUP_ZOOM_FIELD, TILE_LAYERS_KEY,
     group_of, group_sources,
 )
@@ -428,7 +429,7 @@ class GDALTilesGenerator:
         # Below the highest zoom, lines are joined within cells of a tile's
         # size at the run's last zoom (see _vrt_layer_block).
         cell = 2 * _WORLD_HALF / 2 ** last_zoom if min_area is not None else None
-        with open(vrt_path, "w", encoding="utf-8") as f:
+        with open(vrt_path, "w", encoding="utf-8", newline="") as f:  # Line breaks in SQL text kept as written.
             f.write("<OGRVRTDataSource>\n")
             for layer, entry_name, _, _ in entries:
                 f.write(self._vrt_layer_block(layer, style_text, min_area, cell, entry_name))
@@ -747,8 +748,8 @@ class GDALTilesGenerator:
             names = [defn.GetFieldDefn(i).GetName() for i in range(defn.GetFieldCount())]
             tiled = [quote(n) for n in names if self._is_tiled_field(n, style_text)]
             untiled = [quote(n) for n in names if not self._is_tiled_field(n, style_text)]
-            # Labels keep their lines: QGIS labels each one (joined, they
-            # would be fewer, elsewhere).
+            # Labels drawn from these rows (along the lines, kept upright)
+            # are drawn from the joined lines alike (see keeps_line_direction).
             symbology = self._parse_layer_zoom(layer, "t") == 0
             columns = "".join(", " + t for t in tiled)
             if (cell and geometry == "01" and symbology and self._sqlite_geometry()
@@ -782,17 +783,13 @@ class GDALTilesGenerator:
         )
 
     def _directed(self, name: str) -> bool:
-        """Whether a dataset's lines must stay as they are: drawn along their
-        direction (an offset, a pattern or a gradient), which joining them
-        may reverse, or labelled (a label layer reads them, see
-        share_tile_layers), where QGIS labels each line."""
+        """Whether a dataset's lines must stay as they are (see
+        keeps_line_direction): a style layer drawing them needs their
+        direction or each line as it is."""
         if not hasattr(self, "_directed_layers"):
-            self._directed_layers = set()
-            for layer_def in self.style.get("layers", []):
-                paint = layer_def.get("paint", {})
-                if layer_def.get("type") == "symbol" or (layer_def.get("type") == "line" and any(
-                        paint.get(key) not in (None, 0) for key in ("line-offset", "line-pattern", "line-gradient"))):
-                    self._directed_layers.add(layer_def.get("source-layer"))
+            self._directed_layers = {layer_def.get("source-layer")
+                                     for layer_def in self.style.get("layers", [])
+                                     if keeps_line_direction(layer_def)}
         shared = self._shared_tile_layers()
         return name in self._directed_layers or shared.get(name) in self._directed_layers
 
@@ -823,13 +820,14 @@ class GDALTilesGenerator:
     def _is_tiled_field(field_name: str, style_text: str) -> bool:
         """Whether a dataset field belongs in the tiles.
 
-        q2vt_orig_id only serves the rules export, q2vt_description is in
+        q2vt_orig_id and q2vt_place_fid only serve the export (rules,
+        label placement), q2vt_description is in
         the style's metadata (one per rule, not per feature), and
         data-defined property fields matter only if the style references
         them.
         """
         if field_name in (f"{_FIELD_PREFIX}_orig_id", f"{_FIELD_PREFIX}_biggest",
-                          f"{_FIELD_PREFIX}_description"):
+                          f"{_FIELD_PREFIX}_description", f"{_FIELD_PREFIX}_place_fid"):
             return False
         if f"{_FIELD_PREFIX}_property_" in field_name:
             return field_name in style_text

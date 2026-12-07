@@ -65,6 +65,10 @@ class TilesStyler:
         # drawn from and until (exclusive), from the rule's scale range.
         # The styles' whole zoom levels are the tiles that hold the data.
         self.zoom_ranges: Dict[str, Tuple[float, float]] = {}
+        # Per style name of a fill or line symbol: its source layer's opacity
+        # and blend mode (QPainter.CompositionMode), which the web style
+        # applies to the layer as a whole (*-layer-opacity, *-layer-blend).
+        self.compositing: Dict[str, Tuple[float, int]] = {}
 
     def apply_styling(self) -> QgsVectorTileLayer:
         """Apply all rule styles to the tiles layer."""
@@ -194,11 +198,20 @@ class TilesStyler:
             new_symbol = self._create_transformed_symbol(1, symbol_layer, symbol)
 
         new_symbol = new_symbol.clone()
-        # The source layer's opacity, which the tiles layer has no place for.
+        # The source layer's opacity and blend mode, which the tiles layer has
+        # no place for. Fills and lines get them as a whole layer in the web
+        # style (overlapping features don't darken, as in QGIS); markers,
+        # drawn as icons, get the opacity in their own.
         try:
-            new_symbol.setOpacity(new_symbol.opacity() * flat_rule.layer.opacity())
-        except (AttributeError, RuntimeError):
-            pass
+            opacity, blend = flat_rule.layer.opacity(), flat_rule.layer.blendMode()
+            blend = int(getattr(blend, "value", blend))
+        except (AttributeError, RuntimeError, TypeError):
+            opacity, blend = 1.0, 0
+        if new_symbol.type() in (Qgis.SymbolType.Fill, Qgis.SymbolType.Line):
+            if opacity < 1 or blend:
+                self.compositing[style.styleName()] = (opacity, blend)
+        elif opacity < 1:
+            new_symbol.setOpacity(new_symbol.opacity() * opacity)
         style.setSymbol(new_symbol)
 
     @staticmethod

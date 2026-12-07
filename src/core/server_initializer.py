@@ -3,8 +3,8 @@
 The export folder is a complete static web map, ready for any web server or
 static host (e.g. GitHub Pages):
 
-    index.html                 the viewer page (MapLibre or OpenLayers)
-    ml/, ol/                   the viewers' scripts
+    index.html                 the viewer page (MapLibre)
+    ml/                        the viewer's scripts
     style/                     style.json, sprite/, glyphs/, search.json
     tiles.pmtiles              the vector tiles
     server/                    the local server, for viewing it on this computer
@@ -66,7 +66,7 @@ Set WshShell = Nothing
     def __init__(self, extent, min_zoom: int, output_dir: str):
         self.extent = extent
         self.min_zoom = min_zoom
-        # One viewer page for both map libraries (see resources/viewer).
+        # The viewer page and its scripts (see resources/viewer).
         self.viewer_dir = join(_RESOURCES, 'viewer')
         self.output_dir = output_dir
         self.port = _PORT
@@ -87,8 +87,7 @@ Set WshShell = Nothing
     def _write_viewer(self, output_folder: str):
         """The viewer page as the folder's index.html, with its scripts."""
         copy2(join(self.viewer_dir, "viewer.html"), join(output_folder, "index.html"))
-        for library in ("ml", "ol"):
-            copytree(join(self.viewer_dir, library), join(output_folder, library), dirs_exist_ok=True)
+        copytree(join(self.viewer_dir, "ml"), join(output_folder, "ml"), dirs_exist_ok=True)
 
     def _write_server_files(self, output_folder: str, server_dir: str):
         """Copy/write the server and launcher files to the output directory."""
@@ -158,7 +157,7 @@ Set WshShell = Nothing
         # The URLs' version: unique per export (its folder), so browsers may
         # keep the tiles and never show an earlier export's.
         version = basename(normpath(output_folder))
-        # Both viewers read their settings from the page; the output
+        # The viewer reads its settings from the page; the output
         # folder's name keys the drawings the browser keeps for this map.
         self.replace_in_file(
             join(output_folder, "index.html"),

@@ -1,5 +1,5 @@
-// The viewer's controls, shared by the MapLibre and OpenLayers viewers. Each
-// viewer passes an adapter with the same interface over its map library:
+// The viewer's controls. The MapLibre viewer passes an adapter with this
+// interface over its map:
 //
 //   ready                      Promise, resolved once the style has loaded
 //   getZoom()                  current zoom (MapLibre's numbering)
@@ -27,21 +27,6 @@ import { formatCoordinate } from './geo.js';
 import { popupContent } from './popup.js';
 import { createSearch } from './search.js';
 import { load, save } from './storage.js';
-
-// MapLibre draws everything the export makes (balloon signs, stretched
-// label backgrounds, labels moving around their point): recommended.
-const VIEWERS = [['ml', 'MapLibre', true], ['ol', 'OpenLayers', false]];
-
-/** Reopen the page in another map library at the same place and zoom. */
-function switchViewer(map, viewer) {
-    try { window.localStorage.setItem('q2vt:viewer', viewer); } catch (e) { /* private mode */ }
-    const params = new URLSearchParams(window.location.search);
-    const [lon, lat] = map.getCenter();
-    params.set('viewer', viewer);
-    params.set('z', map.getZoom().toFixed(2));
-    params.set('c', `${lon.toFixed(6)},${lat.toFixed(6)}`);
-    window.location.search = params.toString();
-}
 
 const PANEL_KEY = 'q2vt:settings-open';
 
@@ -120,26 +105,12 @@ export async function startViewer(map, config) {
             hidePopup();  // The next hover shows the new kind.
         },
     });
-    // The other map library reopens the page at the same place and zoom.
-    const viewerControl = createSegmented({
-        label: 'Viewer',
-        columns: 2,
-        options: VIEWERS.map(([id, name, recommended]) => ({
-            id,
-            label: name,
-            badge: recommended ? 'Recommended' : undefined,
-            title: `Show this map with ${name}${recommended ? ' (recommended: draws everything the export makes)' : ''}`,
-        })),
-        current: config.viewer,
-        onChoose: (id) => switchViewer(map, id),
-    });
     const basemaps = createBasemapControl({ apply: (b) => map.setBasemap(b), initial: config.basemap });
     const mapOnly = createMapOnly();
     const settings = createSettingsPanel([
         // The switch, then the choices.
         settingsRow('Map only', mapOnly.toggle),
         settingsRow('Popups', popupControl.element),
-        settingsRow('Viewer', viewerControl.element),
         ...basemaps.rows,  // Background, and OpenFreeMap's label language.
     ]);
 

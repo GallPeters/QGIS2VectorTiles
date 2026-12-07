@@ -4,15 +4,12 @@
 // PMTiles file, read with HTTP range requests.
 //
 // The PMTiles source becomes a plain vector source with the archive's zoom
-// levels and bounds, whose tile URLs each viewer chooses (tileUrls):
-// MapLibre reads pmtiles://<archive>/{z}/{x}/{y} with the pmtiles
-// protocol, OpenLayers <archive>#pmtiles={z}/{x}/{y} with readPmtilesTile()
-// (its style loader rewrites URLs with another scheme).
+// levels and bounds, whose tiles MapLibre reads as
+// pmtiles://<archive>/{z}/{x}/{y} with the pmtiles protocol (tileUrls).
 
 import { FetchSource, PMTiles } from 'pmtiles';
 
 const PMTILES_PREFIX = 'pmtiles://';
-const OL_TILE = /^(.+)#pmtiles=(\d+)\/(\d+)\/(\d+)$/;
 
 /** Open archives by URL, shared by the style and the tile requests. */
 export const archives = new Map();
@@ -121,10 +118,9 @@ async function prefetchLeaves(archive) {
     }
 }
 
-/** Tile URL templates of an archive, per viewer. */
+/** Tile URL templates of an archive. */
 export const tileUrls = {
     maplibre: (url) => `${PMTILES_PREFIX}${url}/{z}/{x}/{y}`,
-    openlayers: (url) => `${url}#pmtiles={z}/{x}/{y}`,
 };
 
 /** ``url`` made absolute against ``base``; {placeholders} are kept as they
@@ -213,12 +209,3 @@ export async function loadStyle(styleUrl, tileUrl, liveUrl = null) {
     return style;
 }
 
-/** The tile behind an OpenLayers PMTiles tile URL, as a Response (empty
- * where the archive has no tile); null for other URLs. */
-export function readPmtilesTile(url) {
-    const match = OL_TILE.exec(url);
-    if (!match) return null;
-    const [, archiveUrl, z, x, y] = match;
-    return archiveAt(archiveUrl).getZxy(+z, +x, +y)
-        .then((tile) => new Response(tile ? tile.data : new ArrayBuffer(0)));
-}

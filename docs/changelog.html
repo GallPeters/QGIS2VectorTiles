@@ -84,6 +84,7 @@
     <nav class="versions" aria-label="Releases">
       <h2>Releases</h2>
       <ol>
+        <li><a href="#v4-6">v4.6<small>Coming soon</small></a></li>
         <li><a href="#v4-5">v4.5<small>Coming soon</small></a></li>
         <li><a href="#v4-4">v4.4<small>Nov 2026</small></a></li>
         <li><a href="#v4-3">v4.3<small>Nov 2026</small></a></li>
@@ -131,6 +132,23 @@
   Move class="latest" and <span class="tag">Latest</span> to the new
   release, and add it to the "Releases" list above.
 -->
+  <article class="release" id="v4-6">
+    <div class="release-meta">
+      <h2>v4.6</h2>
+      <span class="tag muted">Coming soon</span>
+    </div>
+    <ul>
+      <li><strong>Layer blending modes</strong> (multiply, screen, overlay...) for fills and lines.</li>
+      <li><strong>Layer opacity</strong> as in QGIS: overlapping features don't darken.</li>
+      <li><strong>Data-defined dashes</strong>: dash patterns and line styles per feature.</li>
+      <li>Labels <strong>outside polygons</strong> placed by QGIS, where QGIS puts them.</li>
+      <li><strong><code>@zoom_level</code></strong>, <code>@vector_tile_zoom</code> and other map variables in rules and expressions.</li>
+      <li>Lines drawn and labelled <strong>joined</strong>: fewer pieces, fewer repeated labels.</li>
+      <li><strong>Faster exports</strong>: expressions with <code>eval('...')</code> run in GDAL, not Python.</li>
+      <li><strong>MapLibre 6.21</strong> in the web map.</li>
+      <li>The <strong>OpenLayers viewer is removed</strong>: the web map is MapLibre's.</li>
+    </ul>
+  </article>
   <article class="release" id="v4-5">
     <div class="release-meta">
       <h2>v4.5</h2>

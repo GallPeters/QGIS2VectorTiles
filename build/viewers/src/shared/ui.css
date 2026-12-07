@@ -1,4 +1,4 @@
-/* Viewer controls shared by the MapLibre and OpenLayers viewers. */
+/* Viewer controls. */
 
 :root {
     --q2vt-bg: #ffffff;
@@ -170,37 +170,13 @@ body { font-family: var(--q2vt-font); }
 .q2vt-search-where { font-size: 11px; color: var(--q2vt-muted); margin-top: 2px; }
 .q2vt-search-message { padding: 9px 10px; font-size: 12px; color: var(--q2vt-muted); }
 
-/* ---- Right: the map's zoom buttons, alike in both viewers ------------- */
-.q2vt-ol-right {
-    position: absolute; top: 10px; right: 10px;
-    display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
-}
-.q2vt-ol-right .ol-control { position: static; }
-.q2vt-ol-right .ol-rotate.ol-hidden { display: none; }
-.q2vt-ol-right .ol-rotate {
-    padding: 0; background: var(--q2vt-bg); overflow: hidden;
-    border: 1px solid var(--q2vt-border); border-radius: var(--q2vt-radius); box-shadow: var(--q2vt-shadow);
-}
-.q2vt-ol-right .ol-rotate button {
-    display: block; width: 38px; height: 38px; margin: 0; border-radius: 0;
-    background: var(--q2vt-bg); color: #333333; font: 600 18px/1 var(--q2vt-font);
-}
+/* ---- Right: the map's zoom buttons ----------------------------------- */
 .maplibregl-ctrl-top-right .maplibregl-ctrl-group {
     border: 1px solid var(--q2vt-border); border-radius: var(--q2vt-radius);
     box-shadow: var(--q2vt-shadow); overflow: hidden;
 }
 .maplibregl-ctrl-group button { width: 38px; height: 38px; }
 .maplibregl-ctrl-group button + button { border-top-color: var(--q2vt-border); }
-.ol-zoom {
-    padding: 0; background: var(--q2vt-bg) !important; overflow: hidden;
-    border: 1px solid var(--q2vt-border); border-radius: var(--q2vt-radius); box-shadow: var(--q2vt-shadow);
-}
-.ol-zoom button {
-    display: block; width: 38px; height: 38px; margin: 0; border-radius: 0;
-    background: var(--q2vt-bg); color: #333333; font: 600 22px/1 var(--q2vt-font);
-}
-.ol-zoom button:hover, .ol-zoom button:focus { background: #f3f4f6; color: var(--q2vt-text); outline: none; }
-.ol-zoom .ol-zoom-in { border-bottom: 1px solid var(--q2vt-border); }
 
 /* ---- Embedded (?embed=1): only the map, its zoom buttons and scale ---- */
 .q2vt-embed .q2vt-top-left { display: none !important; }
@@ -208,8 +184,7 @@ body { font-family: var(--q2vt-font); }
 /* ---- Map only: every control hidden but the credits and scale -------- */
 .q2vt-map-only .q2vt-top-left,
 .q2vt-map-only .q2vt-coords,
-.q2vt-map-only .maplibregl-ctrl-top-right,
-.q2vt-map-only .q2vt-ol-right { display: none !important; }
+.q2vt-map-only .maplibregl-ctrl-top-right { display: none !important; }
 .q2vt-exit-map-only {
     display: none; position: absolute; top: 10px; right: 10px; z-index: 6;
     align-items: center; justify-content: center; width: 34px; height: 34px; padding: 0;

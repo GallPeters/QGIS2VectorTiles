@@ -562,8 +562,7 @@ def _label_stand_in(layer_def: dict, low: float) -> Optional[dict]:
     below its first whole zoom only (its filter's zoom is the tile's), which
     MapLibre draws in place of the new zoom's until they load: transparent
     below the layer's own start, and keeping no other label from its place
-    (ignore-placement). None when its opacity depends on the zoom.
-    OpenLayers, which draws no tiles in place of others, leaves it out."""
+    (ignore-placement). None when its opacity depends on the zoom."""
     stand_in = copy.deepcopy(layer_def)
     layout, paint = stand_in.setdefault("layout", {}), stand_in.setdefault("paint", {})
     kinds = ["text"] + (["icon"] if "icon-image" in layout else [])
@@ -1252,8 +1251,28 @@ class LinePropertyExtractor:
             symbol_layer, "penStyle", "strokeStyle", "pen_style"
         )
 
+        if not (custom_dash_enabled and dash_vector):
+            dash_vector = None
+        return LinePropertyExtractor.dashes_of(symbol_layer, width_px, dash_vector, pen_style)
+
+    # Qt's own patterns, as [dash, gap, ...] multiples of the line width.
+    _PEN_PATTERNS = {
+        2: [4, 2],             # DashLine
+        3: [1, 2],             # DotLine
+        4: [4, 2, 1, 2],       # DashDotLine
+        5: [4, 2, 1, 2, 1, 2], # DashDotDotLine
+    }
+    # A data-defined pen style's values (QgsSymbolLayerUtils.decodePenStyle).
+    _PEN_STYLE_NAMES = {"no": 0, "solid": 1, "dash": 2, "dot": 3, "dash dot": 4, "dash dot dot": 5}
+
+    @staticmethod
+    def dashes_of(symbol_layer: QgsSimpleLineSymbolLayer, width_px: float,
+                  dash_vector: Optional[List[float]], pen_style) -> Optional[List[float]]:
+        """``line-dasharray`` of a custom dash vector (lengths in the dash
+        pattern's unit) or else a Qt pen style, on the symbol layer's line;
+        None for a solid line."""
         pattern = None
-        if custom_dash_enabled and dash_vector:
+        if dash_vector:
             dash_unit = PropertyExtractor.get_attribute(
                 symbol_layer, "customDashPatternUnit", "customDashVectorUnit"
             )
@@ -1276,17 +1295,21 @@ class LinePropertyExtractor:
                     for d in dash_vector
                 ]
         else:
-            # Qt's own patterns, as [dash, gap, ...] multiples of the line width.
-            fixed_presets = {
-                2: [4, 2],             # DashLine
-                3: [1, 2],             # DotLine
-                4: [4, 2, 1, 2],       # DashDotLine
-                5: [4, 2, 1, 2, 1, 2], # DashDotDotLine
-            }
-            pattern = fixed_presets.get(PropertyExtractor.enum_int(pen_style))
+            pattern = LinePropertyExtractor._PEN_PATTERNS.get(PropertyExtractor.enum_int(pen_style))
         if pattern is None:
             return None
         return LinePropertyExtractor.dashes_for_cap(pattern, PropertyExtractor.enum_int(symbol_layer.penCapStyle()))
+
+    @staticmethod
+    def dash_vector_of(text) -> Optional[List[float]]:
+        """A data-defined custom dash pattern's value ("5;2", as QGIS
+        reads it: lengths split by semicolons) as its lengths; None when
+        it isn't one."""
+        try:
+            lengths = [float(part) for part in str(text).split(";") if part.strip()]
+        except ValueError:
+            return None
+        return lengths if len(lengths) >= 2 and all(length >= 0 for length in lengths) else None
 
     # Qt's square cap (Qt.PenCapStyle.SquareCap).
     _SQUARE_CAP = 16
@@ -2495,7 +2518,10 @@ class TextPropertyExtractor:
         a balloon callout that QGIS moves around its point (more than one
         position), at a fixed distance and size, its balloon pointing at the
         point from the side QGIS puts it on. Its background, if any, is
-        drawn as its icon, the balloon as a layer of its own below it."""
+        drawn as its icon, the balloon as a layer of its own below it.
+        Also a polygon's label placed outside it (outside_polygon_placed)."""
+        if TextPropertyExtractor.outside_polygon_placed(label_settings, geometry_type):
+            return True
         callout = label_settings.callout()
         if (callout is None or not callout.enabled() or callout.type() != "balloon"
                 or callout.fillSymbol() is None):
@@ -2511,6 +2537,28 @@ class TextPropertyExtractor:
             return False
         _, offset = TextPropertyExtractor.fixed_anchor(label_settings)
         return all(isinstance(v, (int, float)) for v in offset)
+
+    @staticmethod
+    def outside_polygon_placed(label_settings: QgsPalLayerSettings, geometry_type=None) -> bool:
+        """Whether QGIS places a polygon's label outside it (label_placer):
+        "outside polygons", one label per feature, no callout, no
+        data-defined position, a size on screen. MapLibre can't put a label
+        outside a polygon's outline: each is drawn where QGIS puts it, from
+        the polygon's label point, and only the labels QGIS shows."""
+        try:
+            if (geometry_type is None or PropertyExtractor.enum_int(geometry_type)
+                    != PropertyExtractor.enum_int(Qgis.GeometryType.Polygon)):
+                return False
+            if PropertyExtractor.enum_int(label_settings.placement) != TextPropertyExtractor._OUTSIDE_POLYGONS:
+                return False
+            callout = label_settings.callout()
+            if callout is not None and callout.enabled():
+                return False
+            if label_settings.labelPerPart or TextPropertyExtractor._positioned(label_settings):
+                return False
+            return not PropertyExtractor.is_map_unit(label_settings.format().sizeUnit())
+        except (AttributeError, RuntimeError, TypeError):
+            return False
 
     @staticmethod
     def has_drawn_callout(label_settings: QgsPalLayerSettings, geometry_type=None) -> bool:
@@ -2822,6 +2870,7 @@ class QgisMapLibreStyleExporter:
         html_slots: Optional[Dict[str, Dict[str, int]]] = None,
         html_samples: Optional[Dict[str, Dict[str, str]]] = None,
         placements: Optional[dict] = None,
+        compositing: Optional[Dict[str, tuple]] = None,
     ):
         """Initialise the exporter.
 
@@ -2846,6 +2895,9 @@ class QgisMapLibreStyleExporter:
         # Per style name: the exact zooms it is drawn from and until
         # (TilesStyler.zoom_ranges); otherwise its whole zoom levels.
         self.zoom_ranges = zoom_ranges or {}
+        # Per style name: its source layer's opacity and blend mode
+        # (TilesStyler.compositing), applied to its fill and line layers.
+        self.compositing = compositing or {}
         # Per dataset: its colour fields holding raw colour values, mapped to
         # colours in the style (_map_raw_colors); others hold #RRGGBBAA.
         self.raw_colors = raw_colors or {}
@@ -3034,6 +3086,7 @@ class QgisMapLibreStyleExporter:
             self.source_name, min_zoom, max_zoom,
         )
         self._apply_rule_filter(style, first)
+        self._apply_compositing(style.styleName(), self.style["layers"][first:])
         # Each symbol layer's "enabled" property: its layer's id is the style
         # name, "_layerN" for the Nth symbol layer of a line symbol.
         symbol = style.symbol()
@@ -3045,6 +3098,49 @@ class QgisMapLibreStyleExporter:
             prop = symbol.symbolLayer(index).dataDefinedProperties().property(
                 QgsSymbolLayer.Property.PropertyLayerEnabled)
             self._apply_enabled(layer_def, PropertyExtractor.enabled_condition(prop))
+
+    # QPainter.CompositionMode values and their MapLibre layer blend modes.
+    _BLEND_MODES = {
+        0: "normal", 12: "plus-lighter", 13: "multiply", 14: "screen", 15: "overlay",
+        16: "darken", 17: "lighten", 18: "color-dodge", 19: "color-burn",
+        20: "hard-light", 21: "soft-light", 22: "difference", 23: "exclusion",
+    }
+
+    def _apply_compositing(self, style_name: str, layer_defs: list):
+        """A source layer's opacity and blend mode on its style's fill and
+        line layers, which MapLibre composites as a whole onto the map below,
+        as QGIS does. Other layers (marker lines' icons) take the opacity on
+        their own; they have no blend mode. QGIS's clipping modes (masked
+        by the layers below and so on) have no counterpart: drawn as normal."""
+        opacity, blend = self.compositing.get(style_name, (1.0, 0))
+        mode = self._BLEND_MODES.get(blend, "normal")
+        for layer_def in layer_defs:
+            kind = layer_def.get("type")
+            paint = layer_def.setdefault("paint", {})
+            if kind in ("fill", "line"):
+                if opacity < 1:
+                    paint[f"{kind}-layer-opacity"] = round(opacity, 3)
+                if mode != "normal":
+                    paint[f"{kind}-layer-blend"] = mode
+            elif opacity < 1:
+                keys = {"symbol": ("icon-opacity", "text-opacity"),
+                        "circle": ("circle-opacity", "circle-stroke-opacity")}.get(kind, ())
+                for key in keys:
+                    paint[key] = self._scaled_opacity(paint.get(key, 1), opacity)
+
+    @staticmethod
+    def _scaled_opacity(value, factor: float):
+        """An opacity value times ``factor``; a zoom curve (step or
+        interpolate, which must stay outermost) has its outputs scaled."""
+        if isinstance(value, (int, float)):
+            return round(value * factor, 3)
+        if isinstance(value, list) and value[:1] in (["step"], ["interpolate"]):
+            # Outputs: ["step", input, out, stop, out...], ["interpolate", type, input, stop, out...].
+            curve = list(value)
+            for i in range(2 if value[0] == "step" else 4, len(curve), 2):
+                curve[i] = QgisMapLibreStyleExporter._scaled_opacity(curve[i], factor)
+            return curve
+        return ["*", value, round(factor, 3)]
 
     def _convert_labeling_style(self, style):
         """Convert a single ``QgsVectorTileBasicLabelingStyle`` into a MapLibre symbol layer."""
@@ -3351,19 +3447,16 @@ class QgisMapLibreStyleExporter:
         if hasattr(font_marker, "fontStyle") and font_marker.fontStyle():
             font.setStyleName(font_marker.fontStyle())
         background, padding = TextPropertyExtractor.buffer_shape(reach, size_px, font, 1.2, color)
-        name, text_fit, _, box = self._label_shape(background, 0)
+        name, text_fit, _, _ = self._label_shape(background, 0)
         if not name:
             return layer_def
-        # The shape draws the buffer (a halo that wide shows its letters' boxes);
-        # OpenLayers outlines the text (see textbackground.js).
-        box.update(padding=padding, halo=round(reach, 2))
+        # The shape draws the buffer (a halo that wide shows its letters' boxes).
         layer_def["paint"].pop("text-halo-color")
         layer_def["paint"].pop("text-halo-width")
         layer_def["layout"].update({
             "icon-image": name, "icon-text-fit": text_fit, "icon-text-fit-padding": padding,
             "icon-allow-overlap": True, "icon-ignore-placement": True,
         })
-        layer_def["metadata"] = dict(layer_def.get("metadata") or {}, **{"q2vt:text-background": box})
         return layer_def
 
     def _heatmap_layer(self, symbol_layer: QgsSymbolLayer, layer_def: dict, dataset: str) -> Optional[dict]:
@@ -3471,9 +3564,8 @@ class QgisMapLibreStyleExporter:
                          dataset: str, text_font, glyph_dataset: str) -> Optional[tuple]:
         """An HTML label's text-field: a ``format`` of its slots (html_label.py),
         each run in its own font, size and colour, a run on a background
-        colour as its badge image, by slot tier (_tiered_format); and the
-        same for OpenLayers (fonts and sizes, badges as text: it draws
-        neither colours nor images in a text). None for other labels."""
+        colour as its badge image, by slot tier (_tiered_format).
+        None for other labels."""
         if not text_format.allowHtmlFormatting():
             return None
         field = label_settings.fieldName
@@ -3481,7 +3573,6 @@ class QgisMapLibreStyleExporter:
         if not slots:
             return None
         rich = RichFields(field)
-        base = BaseFormat.of(text_format)
         default_font = text_font if isinstance(text_font, list) and text_font[:1] == ["match"] else (
             ["literal", text_font] if isinstance(text_font, list) else ["literal", [text_font]])
         found = self._distinct_field_values(dataset, [name for i in range(slots)
@@ -3492,7 +3583,7 @@ class QgisMapLibreStyleExporter:
         for key in keys:
             self.glyphs.setdefault(key, []).append((glyph_dataset, field))
         base_color = TextPropertyExtractor.get_text_color(text_format, label_settings)
-        ml_slots, ol_slots = [], []  # Each slot's format sections.
+        ml_slots = []  # Each slot's format sections.
         for i in range(slots):
             options = {"font-scale": ["coalesce", ["get", rich.scale(i)], 1]}
             if keys:
@@ -3501,7 +3592,6 @@ class QgisMapLibreStyleExporter:
                     font += [key, ["literal", [key]]]
                 options["text-font"] = font + [default_font]
             text = ["coalesce", ["get", rich.text(i)], ""]
-            ol_slots.append([text, dict(options)])
             if colors:
                 options["text-color"] = ["case", ["has", rich.color(i)], ["to-color", ["get", rich.color(i)]], base_color]
             if badges:
@@ -3514,7 +3604,7 @@ class QgisMapLibreStyleExporter:
                 # Without a badge an empty name: no image, no width.
                 sections += [["image", ["coalesce", ["get", rich.image(i)], ""]], {"vertical-align": "center"}]
             ml_slots.append(sections)
-        ml, ol = _tiered_format(rich, ml_slots), _tiered_format(rich, ol_slots)
+        ml = _tiered_format(rich, ml_slots)
         if badges:
             for name in badges:
                 badge = parse_badge_name(name)
@@ -3522,7 +3612,65 @@ class QgisMapLibreStyleExporter:
                     self.marker_symbols[name] = TextBadge(*badge)
                     self._tallest_badges[(dataset, field)] = max(
                         self._tallest_badges.get((dataset, field), 0), badge_layout(TextBadge(*badge))[3])
-        return ml, ol
+        return ml
+
+    # A solid line's dash array, for a feature of a dashed layer drawn solid.
+    _SOLID_DASHES = [1, 0]
+
+    def _dashes_by_feature(self, symbol_layer, dataset: str, width_px: float,
+                           static: Optional[List[float]]) -> Optional[Union[List, list]]:
+        """``line-dasharray`` of a line whose dash pattern or pen style is
+        data-defined: each value the features have (read from the dataset)
+        becomes its pattern, as the static one is made (dashes_of); a
+        data-defined pen style replaces the dash pattern, as in QGIS.
+        ``static`` otherwise."""
+        props = symbol_layer.dataDefinedProperties()
+        style_prop = props.property(QgsSymbolLayer.Property.PropertyStrokeStyle)
+        dash_prop = props.property(QgsSymbolLayer.Property.PropertyCustomDash)
+        for prop, kind in ((style_prop, "style"), (dash_prop, "dash")):
+            value = PropertyExtractor.get_value_or_expression(None, prop)
+            if value is None:
+                continue
+            values = [value] if not isinstance(value, list) else self._distinct_values(dataset, value[1])
+
+            def pattern_of(text):
+                if kind == "style":
+                    code = LinePropertyExtractor._PEN_STYLE_NAMES.get(str(text).strip().lower())
+                    if code is None:
+                        return static
+                    return LinePropertyExtractor.dashes_of(symbol_layer, width_px, None, code)
+                vector = LinePropertyExtractor.dash_vector_of(text)
+                return static if vector is None else LinePropertyExtractor.dashes_of(
+                    symbol_layer, width_px, vector, None)
+
+            if not isinstance(value, list):
+                return pattern_of(value)
+            default = static or self._SOLID_DASHES
+            cases = []
+            for text in sorted(values)[:256]:
+                pattern = pattern_of(text) or self._SOLID_DASHES
+                if pattern != default:
+                    cases += [text, ["literal", pattern]]
+            if not cases:
+                return static
+            return ["match", ["to-string", ["get", value[1]]], *cases, ["literal", default]]
+        return static
+
+    @staticmethod
+    def _hide_no_pen(layer_def: dict, symbol_layer) -> None:
+        """A line whose data-defined pen style is "no" is not drawn, as in
+        QGIS: line-opacity 0 for those features (not with an opacity by
+        zoom, which must stay outermost)."""
+        prop = symbol_layer.dataDefinedProperties().property(QgsSymbolLayer.Property.PropertyStrokeStyle)
+        value = PropertyExtractor.get_value_or_expression(None, prop)
+        if not (isinstance(value, list) and len(value) > 1 and isinstance(value[1], str)):
+            return
+        paint = layer_def["paint"]
+        opacity = paint.get("line-opacity", 1)
+        if isinstance(opacity, list) and opacity[:1] in (["step"], ["interpolate"]):
+            return
+        paint["line-opacity"] = ["case", ["==", ["downcase", ["to-string", ["get", value[1]]]], "no"],
+                                 0, opacity]
 
     def _distinct_values(self, dataset: str, field: str) -> List[str]:
         """The distinct non-NULL values of a dataset's field, as text."""
@@ -3536,6 +3684,8 @@ class QgisMapLibreStyleExporter:
             # OGR SQL over the plugin's own dataset; every name is quoted.
             result = ds.ExecuteSQL(
                 f'SELECT DISTINCT "{name}" FROM "{layer.GetName()}"')  # nosec B608
+            if result is None:  # No such field.
+                return []
             values = [f.GetFieldAsString(0) for f in result if f.IsFieldSetAndNotNull(0)]
             ds.ReleaseResultSet(result)
             return values
@@ -4121,8 +4271,10 @@ class QgisMapLibreStyleExporter:
             # 0 for a width by feature or zoom (get_line_dasharray: the static width).
             width_px = width_value if isinstance(width_value, (int, float)) else 0
             dasharray = LinePropertyExtractor.get_line_dasharray(symbol_layer, width_px)
+            dasharray = self._dashes_by_feature(symbol_layer, source_layer_name, width_px, dasharray)
             if dasharray:
                 layer_def["paint"]["line-dasharray"] = dasharray
+            self._hide_no_pen(layer_def, symbol_layer)
 
             layer_def["layout"].update({
                 "line-cap": LinePropertyExtractor.get_line_cap(symbol_layer),
@@ -4277,8 +4429,7 @@ class QgisMapLibreStyleExporter:
             self.glyphs.setdefault(one, []).append((dataset, label_settings.fieldName))
         rich_field = self._rich_text_field(label_settings, text_format, source_layer_name, text_font, dataset)
         if rich_field is not None:
-            layer_def["layout"]["text-field"], ol_field = rich_field
-            layer_def.setdefault("metadata", {})["q2vt:ol-text-field"] = ol_field
+            layer_def["layout"]["text-field"] = rich_field
             # The mark making MapLibre lay it out as a text with sizes (html_label.mixed_shaping).
             for one in fonts:
                 self.glyphs.setdefault(one, []).append((CHARS_PREFIX + MIXED_MARK, None))
@@ -4320,8 +4471,7 @@ class QgisMapLibreStyleExporter:
                     or TextPropertyExtractor.moving_balloon(label_settings, geometry_type)):
                 layer_def["layout"]["text-variable-anchor"] = variable_anchor
                 layer_def["layout"]["text-radial-offset"] = radial
-            # Renderers without variable anchors (OpenLayers' ol-mapbox-style,
-            # QGIS's style converter) read text-anchor and text-offset
+            # Renderers without variable anchors (QGIS's style converter) read text-anchor and text-offset
             # instead: the first position, at the same distance. MapLibre
             # ignores both when the variable anchors are set.
             layer_def["layout"]["text-anchor"] = variable_anchor[0]
@@ -4426,19 +4576,21 @@ class QgisMapLibreStyleExporter:
                 (shape := self._label_shape(wide_buffer[0], 0))[0]:
             # A buffer wider than the halo: drawn behind the text instead
             # (a halo that wide shows its letters' boxes around the shape).
-            name, text_fit, _, box = shape
-            box.update(padding=wide_buffer[1], halo=wide_buffer[1][1])
+            name, text_fit, _, _ = shape
             layer_def["paint"]["text-halo-width"] = 0
             self._apply_icon_from_background(layer_def, wide_buffer[0], style_name,
-                                             (name, text_fit, wide_buffer[1], box))
+                                             (name, text_fit, wide_buffer[1], None))
         else:
             self._apply_default_icon_props(layer_def)
         self._boxed_anchor_offsets(layer_def, label_settings, source_layer_name)
         placed_defs = None
         mark = rule_mark(label_settings)
         placement = self.placements.get(mark) if mark else None
+        # A polygon's label is exported at a point: its placement is the
+        # polygon's (outside_polygon_placed).
         if (placement is not None and source_layer_name in placement.fields
-                and TextPropertyExtractor.placed_by_qgis(label_settings, geometry_type)):
+                and (TextPropertyExtractor.placed_by_qgis(label_settings, geometry_type)
+                     or TextPropertyExtractor.outside_polygon_placed(label_settings, Qgis.GeometryType.Polygon))):
             placed_defs = self._apply_placement(layer_def, label_settings, background, style_name,
                                                 placement, placement.fields[source_layer_name])
         # With variable anchors MapLibre draws an icon fitted to the text at
@@ -4458,10 +4610,7 @@ class QgisMapLibreStyleExporter:
             # but fits its icon to the text laid out at text-anchor: any
             # other anchor there puts the background off the text, towards
             # the point (measured: a badged bus label's cells 3.5 px right
-            # and 3 px low in it). The first position is kept for
-            # OpenLayers, which has no variable anchors (its viewer reads it).
-            layer_def.setdefault("metadata", {})["q2vt:ol-text-anchor"] = layout.get("text-anchor")
-            layer_def["metadata"]["q2vt:ol-text-offset"] = layout.get("text-offset")
+            # and 3 px low in it).
             layout["text-anchor"] = "center"
             layout.pop("text-offset", None)
 
@@ -4617,11 +4766,7 @@ class QgisMapLibreStyleExporter:
         """Configure icon layout/paint from a label background: its marker
         symbol, or a shape's (sprite name, icon-text-fit, padding)."""
         if shape is not None:
-            layer_def["layout"]["icon-image"], text_fit, text_fit_padding, background_box = shape
-            if background_box:
-                # The OpenLayers viewer draws it as the text's own background
-                # (it can't stretch an icon around a label).
-                layer_def["metadata"] = dict(layer_def.get("metadata") or {}, **{"q2vt:text-background": background_box})
+            layer_def["layout"]["icon-image"], text_fit, text_fit_padding, _ = shape
         else:
             try:
                 marker = background.markerSymbol() if hasattr(background, "markerSymbol") else None
@@ -4666,8 +4811,7 @@ class QgisMapLibreStyleExporter:
             pass
 
     def _label_shape(self, background: QgsTextBackgroundSettings, shape_type: int) -> tuple:
-        """(sprite name, icon-text-fit, icon-text-fit-padding, its box for
-        the OpenLayers viewer or None) of a label
+        """(sprite name, icon-text-fit, icon-text-fit-padding, None) of a label
         background rectangle, square, ellipse, circle or SVG (see LabelShape):
         stretched around the text plus the buffer size (QGIS's x and y
         margins), or drawn at its fixed size. A square or circle is drawn
@@ -4713,12 +4857,7 @@ class QgisMapLibreStyleExporter:
         margin_x = max(px(size.width(), background.sizeUnit(), 2.0), 0.0)
         margin_y = max(px(size.height(), background.sizeUnit(), 2.0), 0.0)
         padding = [margin_y, margin_x, margin_y, margin_x]
-        box = {
-            "fill": PropertyExtractor.convert_qcolor_to_maplibre(background.fillColor()),
-            "stroke": PropertyExtractor.convert_qcolor_to_maplibre(background.strokeColor()),
-            "stroke-width": stroke_px, "padding": padding,
-        }
-        return name, "both", padding, box
+        return name, "both", padding, None
 
     def _apply_placement(self, layer_def: dict, label_settings: QgsPalLayerSettings, background,
                          style_name: str, placement, zooms: List[float]) -> List[dict]:
@@ -4736,6 +4875,8 @@ class QgisMapLibreStyleExporter:
         if not places:
             layer_def["_only"] = ["==", 1, 0]
             return [layer_def]
+        if TextPropertyExtractor.outside_polygon_placed(label_settings, Qgis.GeometryType.Polygon):
+            return self._placed_text_bands(layer_def, label_settings, placement, zooms)
         anchors, offsets, images, balloon = [], [], [], None
         for code, place in places:
             probe = {"layout": {}, "paint": {}}
@@ -4755,7 +4896,6 @@ class QgisMapLibreStyleExporter:
                 del balloon_def["layout"][key]
             for key in [k for k in balloon_def["paint"] if k.startswith("icon-")]:
                 del balloon_def["paint"][key]
-            balloon_def.get("metadata", {}).pop("q2vt:text-background", None)
             self._apply_icon_from_background(balloon_def, background, style_name, balloon)
             balloon_def["layout"].update({"icon-allow-overlap": True, "icon-ignore-placement": True,
                                           "text-ignore-placement": True})
@@ -4794,10 +4934,63 @@ class QgisMapLibreStyleExporter:
                 result.append(band)
         return result or [layer_def]
 
+    def _placed_text_bands(self, layer_def: dict, label_settings: QgsPalLayerSettings,
+                           placement, zooms: List[float]) -> List[dict]:
+        """A label without a balloon drawn where QGIS places it (a polygon's
+        label outside it: outside_polygon_placed), per zoom band: its text
+        box's anchor at QGIS's place for it (pixels from its point), the
+        text laid out in MapLibre's shorter box moved as QGIS's box puts it
+        (as _boxed_anchor_offsets does); only the labels QGIS shows."""
+        layout = layer_def["layout"]
+        size = layout.get("text-size")
+        size = size if isinstance(size, (int, float)) and size > 0 else (
+            TextPropertyExtractor.get_text_size_px(label_settings.format()) or 16.0)
+        top = bottom = 0.0
+        metrics = TextPropertyExtractor.label_box_metrics(label_settings.format())
+        if metrics is not None:
+            first, _, last = metrics
+            font = QFont(label_settings.format().font())
+            font.setPixelSize(24)
+            glyph_metrics = QFontMetrics(font)
+            centre = (glyph_metrics.ascent() - glyph_metrics.descent()) / 2 / 24
+            half_line = layout.get("text-line-height",
+                                   TextPropertyExtractor.get_text_line_height(label_settings.format())) / 2
+            top, bottom = (first - half_line - centre) * size, (last - half_line + centre) * size
+        anchors, offsets = [], []
+        for code, place in placement.by_code():
+            anchor, x, y = place[:3]
+            shift = -bottom if anchor.startswith("bottom") else top if anchor.startswith("top") else (top - bottom) / 2
+            anchors += [code, anchor]
+            offsets += [code, ["literal", [round(x / size, 4), round((y + shift) / size, 4)]]]
+        for key in ("text-variable-anchor", "text-radial-offset", "text-variable-anchor-offset"):
+            layout.pop(key, None)
+        # QGIS has placed them apart: each is drawn (and keeps later labels away).
+        layout.update({"text-allow-overlap": True, "text-ignore-placement": False})
+        zooms = sorted(zooms)
+        low, high = layer_def.get("minzoom", 0), layer_def.get("maxzoom", 24)
+        result = []
+        bands = []
+        for index, start in enumerate(zooms):
+            end = zooms[index + 1] if index + 1 < len(zooms) else high
+            band_low, band_high = (low if index == 0 else max(low, start)), min(high, end)
+            if band_high > band_low:
+                bands.append((index, start, band_low, band_high))
+        for number, (index, start, band_low, band_high) in enumerate(bands):
+            field = ["coalesce", ["get", placement_field(placement.number, start)], 0]
+            band = copy.deepcopy(layer_def)
+            band["id"] = f"{layer_def['id']}_p{index}" if index else layer_def["id"]
+            band["minzoom"], band["maxzoom"] = band_low, band_high
+            band["metadata"] = dict(band.get("metadata") or {},
+                                    **{PLACED_BAND_KEY: [number == 0, number == len(bands) - 1]})
+            band["_only"] = [">", field, 0]
+            band["layout"]["text-anchor"] = ["match", field, *anchors, "center"]
+            band["layout"]["text-offset"] = ["match", field, *offsets, ["literal", [0, 0]]]
+            result.append(band)
+        return result or [layer_def]
+
     def _balloon_shape(self, label_settings: QgsPalLayerSettings, layer_def: dict,
                        moving: bool = False, place: Optional[tuple] = None) -> tuple:
-        """(sprite name, icon-text-fit, icon-text-fit-padding, its box for
-        the OpenLayers viewer) of a label's balloon callout drawn as its
+        """(sprite name, icon-text-fit, icon-text-fit-padding, None) of a label's balloon callout drawn as its
         icon (see BalloonShape): around QGIS's label box where QGIS puts it
         (qgis_box_corner), its wedge pointing at the label's point. The
         label's text-anchor and text-offset put MapLibre's text there. A
@@ -4869,22 +5062,7 @@ class QgisMapLibreStyleExporter:
                           else (top - bottom) / 2) / size
                     offsets += [one, [round(x, 4), round(y, 4)]]
                 layout["text-variable-anchor-offset"] = offsets
-        # The OpenLayers viewer draws its first simple fill as the text's background.
-        box = None
-        for symbol_layer in callout.fillSymbol().symbolLayers():
-            if isinstance(symbol_layer, QgsSimpleFillSymbolLayer) and symbol_layer.enabled():
-                no_stroke = symbol_layer.strokeStyle() == Qt.PenStyle.NoPen
-                box = {
-                    "fill": PropertyExtractor.convert_qcolor_to_maplibre(symbol_layer.fillColor()),
-                    "stroke": PropertyExtractor.convert_qcolor_to_maplibre(
-                        QColor(0, 0, 0, 0) if no_stroke else symbol_layer.strokeColor()),
-                    "stroke-width": 0.0 if no_stroke else px(symbol_layer.strokeWidth(),
-                                                             symbol_layer.strokeWidthUnit()),
-                    "padding": [shape.margins[1] + (padding[0] if padding else 0), shape.margins[2],
-                                shape.margins[3] + (padding[2] if padding else 0), shape.margins[0]],
-                }
-                break
-        return name, "both", padding, box
+        return name, "both", padding, None
 
     def _apply_default_icon_props(self, layer_def: dict):
         """Apply default icon layout/paint when no background marker is present."""
@@ -4987,7 +5165,6 @@ class QgisMapLibreStyleExporter:
             first = fonts[-1][1][0] if fonts[0] == "match" else fonts[0]
             default = fontstacks.get(first, first.strip())
             section_fonts(layout.get("text-field"), default)
-            section_fonts((layer_def.get("metadata") or {}).get("q2vt:ol-text-field"), default)
             if fonts[0] != "match":
                 layout["text-font"] = [fontstacks.get(font, font.strip()) for font in fonts]
                 continue

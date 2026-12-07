@@ -170,7 +170,8 @@ class QGIS2VectorTilesAlgorithm(QgsProcessingAlgorithm):
         )
 
         # Kept, hidden and ignored, so that models and scripts that still set
-        # it keep working: since v4.0 one output opens in both viewers.
+        # it keep working: the output opens in the MapLibre viewer (the
+        # OpenLayers viewer was removed in v4.6).
         viewer_param = QgsProcessingParameterEnum(
             self.VIEWER,
             self.tr("Output Viewer (no longer used)"),

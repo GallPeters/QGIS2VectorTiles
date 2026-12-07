@@ -242,3 +242,23 @@ class FlattenedRule:
         else:
             geom_desc_str = f'conversion: {source_geom} to {target_geom}'
         return  "'{" + f'{lyr_name},{rule_type},{rule_index},{geom_desc_str}' + "}'"
+
+
+def keeps_line_direction(layer_def: dict) -> bool:
+    """Whether a style layer needs the lines of its dataset as they are,
+    not joined where they touch (GDALTilesGenerator._vrt_layer_block):
+    a line drawn along its direction (an offset, a pattern or a gradient,
+    which joining may reverse), or symbols that do: icons along the line
+    (arrows), labels placed at a point of each line, labels not kept
+    upright. Labels along a line, kept upright, are drawn alike from the
+    joined line (one per joined line, as QGIS's "merge connected lines")."""
+    kind = layer_def.get("type")
+    if kind == "line":
+        paint = layer_def.get("paint", {})
+        return any(paint.get(key) not in (None, 0) for key in ("line-offset", "line-pattern", "line-gradient"))
+    if kind != "symbol":
+        return False
+    layout = layer_def.get("layout", {})
+    return ("icon-image" in layout
+            or layout.get("symbol-placement", "point") not in ("line", "line-center")
+            or layout.get("text-keep-upright") is False)

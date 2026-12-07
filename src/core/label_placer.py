@@ -54,6 +54,9 @@ from ..utils.zoom_levels import ZoomLevels
 # key), as JSON, inactive (a polygon label's "outside" flag, which a point
 # label never reads): kept through every copy of the settings.
 RULE_PROPERTY = QgsPalLayerSettings.Property.PolygonLabelOutside
+# A placed polygon label's dataset field holding its feature's id (the
+# base layers' q2vt_orig_id): QGIS's labels are matched to its rows by it.
+PLACE_FID_FIELD = f"{_FIELD_PREFIX}_place_fid"
 # The rule key standing for a layer's single labeling (not rule-based).
 SINGLE_LABELING = "*"
 # EPSG:3857 metres per web map pixel at zoom 0 (512 px tiles).
@@ -495,6 +498,7 @@ class LabelPlacer:
                    for rule, mark, dataset, zooms in targets]
         targets = [target for target in targets if target[3]]
 
+        from .maplibre_converter import TextPropertyExtractor  # pylint: disable=import-outside-toplevel
         placements: Dict[Tuple[str, str], Placement] = {}
         values: Dict[str, Dict[str, Dict[tuple, int]]] = defaultdict(dict)
         for rule, mark, dataset, zooms in targets:
@@ -502,16 +506,28 @@ class LabelPlacer:
             wedge = _wedge_pixels(rule.rule.settings())
             name = rule.output_dataset
             fields = placement.fields.setdefault(name, [])
+            # A polygon's label is drawn from its row's own point (its label
+            # point): QGIS's box is moved from the polygon's point to it.
+            own_points = (self._dataset_points(dataset) if TextPropertyExtractor.outside_polygon_placed(
+                rule.rule.settings(), rule.layer.geometryType()) else None)
             for zoom in zooms:
                 field = placement_field(placement.number, zoom)
                 codes = values[name].setdefault(field, {})
                 if zoom not in fields:
                     fields.append(zoom)
+                resolution = _M_PER_PX_Z0 / 2 ** (zoom + _BAND_NUDGE)
                 for (layer_id, provider), by_feature in boxes[zoom].items():
                     if layer_id != mark[0] or (mark[1] != SINGLE_LABELING and provider != mark[1]):
                         continue
                     for fid, box in by_feature.items():
                         point = points[layer_id].get(fid)
+                        if own_points is not None:
+                            own, laid = own_points.get(fid), coordinates[layer_id].get(fid)
+                            if own is None or laid is None:
+                                continue
+                            dx, dy = (laid[0] - own[0]) / resolution, (own[1] - laid[1]) / resolution
+                            box = (box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy)
+                            point = _key(*own)
                         if point is not None:
                             codes[point] = placement.code(_place(box, wedge))
         for name, fields in values.items():
@@ -754,6 +770,26 @@ class LabelPlacer:
         return found
 
     # --- Datasets ---
+
+    @staticmethod
+    def _dataset_points(dataset: QgsVectorLayer) -> Dict[int, Tuple[float, float]]:
+        """A placed polygon label dataset's points (EPSG:3857) by feature id
+        (its PLACE_FID_FIELD)."""
+        found: Dict[int, Tuple[float, float]] = {}
+        src = ogr.Open(dataset.source().split("|")[0])
+        if src is None:
+            return found
+        layer = src.GetLayer(0)
+        index = layer.GetLayerDefn().GetFieldIndex(PLACE_FID_FIELD)
+        if index < 0:
+            return found
+        for feature in layer:
+            geometry = feature.GetGeometryRef()
+            if geometry is None or geometry.IsEmpty() or not feature.IsFieldSetAndNotNull(index):
+                continue
+            first = geometry.GetGeometryRef(0) if geometry.GetGeometryCount() else geometry
+            found.setdefault(int(feature.GetFieldAsDouble(index)), (first.GetX(), first.GetY()))
+        return found
 
     def _write_fields(self, dataset: QgsVectorLayer, fields: Dict[str, Dict[tuple, int]]) -> None:
         """Copy a dataset with ``fields`` added (each feature's value by its

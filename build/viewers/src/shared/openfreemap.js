@@ -4,7 +4,7 @@
 // OpenStreetMap has them, its names in other languages ("name:en", ...).
 
 /** The styles offered: [id, name shown, title]. 3D is Liberty (whose
- * buildings rise) seen tilted, in MapLibre; flat in OpenLayers. */
+ * buildings rise) seen tilted. */
 export const STYLES = [
     ['positron', 'Positron', 'Light and quiet'],
     ['bright', 'Bright', 'Colourful, detailed'],

@@ -86,8 +86,7 @@ class QGIS2VectorTiles:
         cpu_percent: int = 100,
         feedback: QgsProcessingFeedback = None,
     ):
-        # Zoom levels are MapLibre's (512 px tiles), in both web viewers:
-        # the OpenLayers viewer converts them for its own numbering.
+        # Zoom levels are MapLibre's (512 px tiles).
         self.min_zoom = min_zoom
         self.max_zoom = max_zoom
         self.extent = extent or iface.mapCanvas().extent()
@@ -273,6 +272,7 @@ class QGIS2VectorTiles:
         return QgisMapLibreStyleExporter(
             temp_dir, self.utils_dir, styled_layer, self.min_zoom, self.max_zoom,
             extent=self.extent, zoom_ranges=self._styler.zoom_ranges,
+            compositing=self._styler.compositing,
             descriptions=self._descriptions(self._styler.flattened_rules),
             raw_colors=getattr(self, "_raw_colors", {}),
             html_slots=getattr(self, "_html_slots", {}),

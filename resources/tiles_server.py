@@ -1,6 +1,6 @@
 """Serve an exported web map folder: the viewer, the style and the tiles.
 
-The export is a folder of plain files (index.html, ml/, ol/, style/,
+The export is a folder of plain files (index.html, ml/, style/,
 tiles.pmtiles) that works from any web server or static host, such as
 GitHub Pages. It has to be served over HTTP rather than opened as file://,
 because browsers refuse to load ES modules and to fetch() from file://
@@ -12,7 +12,7 @@ this server answers (Python's own http.server does not).
 Directory layout assumed:
     <root>/
         index.html                    # the viewer page
-        ml/, ol/                      # the viewers' scripts
+        ml/                           # the viewer's scripts
         style/                        # style.json, sprite/, glyphs/, search.json
         tiles.pmtiles
         server/

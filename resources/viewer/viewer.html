@@ -6,25 +6,11 @@
     <title>Web map</title>
     <link rel="icon" href="data:,">
     <style>
-        /* MapLibre viewer */
         .q2vt-ml .maplibregl-popup-content { padding: 8px; border-radius: 6px; }
-
-        /* OpenLayers viewer */
-        .q2vt-ol #map { background: #ffffff; }
-        .q2vt-ol-popup {
-            position: relative; background: #ffffff; border-radius: 6px; padding: 6px;
-            box-shadow: 0 3px 14px rgba(0, 0, 0, 0.18); min-width: 60px;
-        }
-        .q2vt-ol-popup:empty { display: none; }
-        .q2vt-ol-popup::after {
-            content: ''; position: absolute; bottom: -8px; left: 50%; margin-left: -8px;
-            border-left: 8px solid transparent; border-right: 8px solid transparent;
-            border-top: 8px solid #ffffff;
-        }
     </style>
     <script>
         // Filled in by the plugin when it serves the map. Zoom levels are
-        // MapLibre's in both viewers (OpenLayers converts them).
+        // MapLibre's.
         window.Q2VT_CONFIG = {
             minZoom: _Q2VT_MINZOOM,
             center: _Q2VT_CENTER,
@@ -53,18 +39,12 @@
             liveRefresh: 30,
         };
 
-        // The map library: ?viewer=ml|ol (set by the viewer switch), else the
-        // one used last, else MapLibre. ?z= and ?c=lon,lat keep the view when
-        // switching. Each library's files are in its own folder.
+        // MapLibre draws the map (its files in ml/; ?viewer= of earlier
+        // versions is ignored). ?z= and ?c=lon,lat open it at a place.
         (function () {
             var config = window.Q2VT_CONFIG;
             var params = new URLSearchParams(window.location.search);
-            var viewer = params.get('viewer');
-            if (viewer !== 'ml' && viewer !== 'ol') {
-                try { viewer = window.localStorage.getItem('q2vt:viewer'); } catch (e) { viewer = null; }
-            }
-            if (viewer !== 'ol') viewer = 'ml';
-            config.viewer = viewer;
+            var viewer = config.viewer = 'ml';
             var zoom = parseFloat(params.get('z'));
             if (isFinite(zoom)) config.startZoom = zoom;
             var center = (params.get('c') || '').split(',').map(Number);
@@ -74,8 +54,8 @@
             // ?embed=1: a clean preview for embedding the map in another
             // page (an iframe): no search or settings.
             if (params.has('embed')) document.documentElement.classList.add('q2vt-embed');
-            document.title = (viewer === 'ol' ? 'OpenLayers' : 'MapLibre') + ' web map';
-            var styles = viewer === 'ol' ? ['ol/ol.css', 'ol/bundle.css'] : ['ml/maplibre-gl.css', 'ml/bundle.css'];
+            document.title = 'MapLibre web map';
+            var styles = ['ml/maplibre-gl.css', 'ml/bundle.css'];
             styles.forEach(function (href) {
                 var link = document.createElement('link');
                 link.rel = 'stylesheet';
@@ -92,7 +72,7 @@
                 if (as) { link.as = as; link.crossOrigin = 'anonymous'; }
                 document.head.appendChild(link);
             };
-            if (viewer === 'ml') preload('modulepreload', 'ml/maplibre-gl.mjs');
+            preload('modulepreload', 'ml/maplibre-gl.mjs');
             preload('preload', config.styleUrl, 'fetch');
         })();
     </script>

@@ -1,16 +1,14 @@
 {
   "name": "q2vt-viewers",
   "private": true,
-  "description": "Builds the MapLibre and OpenLayers web viewers in resources/ml_viewer and resources/ol_viewer.",
+  "description": "Builds the MapLibre web viewer in resources/viewer.",
   "type": "module",
   "scripts": {
     "build": "node build.mjs"
   },
   "dependencies": {
     "@mapbox/mapbox-gl-rtl-text": "0.3.0",
-    "maplibre-gl": "6.13.0",
-    "ol": "10.11.0",
-    "ol-mapbox-style": "13.5.1",
+    "maplibre-gl": "6.21.0",
     "pmtiles": "4.5.0"
   },
   "devDependencies": {

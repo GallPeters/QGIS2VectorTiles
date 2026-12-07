@@ -46,6 +46,7 @@ from ..utils.config import (
     _SIMPLIFICATION_LOW_ZOOM, _TILES_MAX_ZOOM,
 )
 from ..utils.flattened_rule import (
+    keeps_line_direction,
     CLUSTER_SIZE_FIELD, GROUP_ZOOM_FIELD, TILE_LAYERS_KEY, group_of, group_sources,
 )
 from .ddp_fetcher import COLOR_RAW_EXPRESSIONS
@@ -253,14 +254,10 @@ class LiveSqlWriter:
         return f"ST_MakeEnvelope({e.xMinimum()!r}, {e.yMinimum()!r}, {e.xMaximum()!r}, {e.yMaximum()!r}, 3857)"
 
     def _directed_layers(self, shared: Dict[str, str]) -> set:
-        """Datasets whose lines stay as they are in the tiles (drawn along
-        their direction, or labelled): GDALTilesGenerator._directed."""
-        directed = set()
-        for layer_def in self.style.get("layers", []):
-            paint = layer_def.get("paint", {})
-            if layer_def.get("type") == "symbol" or (layer_def.get("type") == "line" and any(
-                    paint.get(key) not in (None, 0) for key in ("line-offset", "line-pattern", "line-gradient"))):
-                directed.add(layer_def.get("source-layer"))
+        """Datasets whose lines stay as they are in the tiles (see
+        keeps_line_direction): GDALTilesGenerator._directed."""
+        directed = {layer_def.get("source-layer") for layer_def in self.style.get("layers", [])
+                    if keeps_line_direction(layer_def)}
         return directed | {name for name, target in shared.items() if target in directed}
 
     # ------------------------------------------------------------------
