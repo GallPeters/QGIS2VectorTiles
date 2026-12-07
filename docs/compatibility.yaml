@@ -257,7 +257,7 @@ categories:
       - qgis_prop: "Simple line: stroke style (dash, dot...)"
         maplibre_prop: "line-dasharray"
         supported: "Yes"
-        data_driven: "No"
+        data_driven: "Yes"
         notes: "Dash, dot, dash dot and dash dot dot presets. A data-defined style (\"dash\", \"dot\", \"dash dot\"...) is drawn per feature (up to 256 different values)."
       - qgis_prop: "Simple line: custom dash pattern"
         maplibre_prop: "line-dasharray"
