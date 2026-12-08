@@ -16,6 +16,9 @@ into the functions below, which give back what QGIS reads:
         $area / $length / $perimeter of a geometry in ``crs``, as QGIS
         measures them (QgsDistanceArea with the project's ellipsoid,
         converted to the project's units)
+    q2vt_dollar_xy(axis, geometry)
+        $x / $y of a geometry as QGIS reads them: a point's, a multipoint's
+        first point's, else NULL
 
 Registered on import (the rules export and its pass processes import it).
 """
@@ -119,6 +122,22 @@ def q2vt_measure(kind, geometry, crs, ellipsoid, unit, feature, parent):
         return None
 
 
+@qgsfunction(group=_GROUP, referenced_columns=[], handlesnull=True)
+def q2vt_dollar_xy(axis, geometry, feature, parent):
+    """$x (``axis`` "x") or $y ("y") of a geometry, as QGIS reads them:
+    a point's coordinate, a multipoint's first point's, else NULL."""
+    if not isinstance(geometry, QgsGeometry) or geometry.isNull() or geometry.isEmpty():
+        return None
+    if geometry.type() != Qgis.GeometryType.Point:
+        return None
+    point = geometry.constGet()
+    if geometry.isMultipart():
+        if point.numGeometries() == 0:
+            return None
+        point = point.geometryN(0)
+    return point.x() if axis == "x" else point.y()
+
+
 # Expression text tokens: string literals, quoted names, $ functions.
 _TOKENS = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|\$[A-Za-z_]\w*")
 
@@ -162,8 +181,8 @@ def source_expression(expression: str, measure: Tuple[str, str, int, int]) -> st
         "$area": f"q2vt_measure('area', {geometry}, {crs_text}, {ellipsoid_text}, {int(area_unit)})",
         "$length": f"q2vt_measure('length', {geometry}, {crs_text}, {ellipsoid_text}, {int(distance_unit)})",
         "$perimeter": f"q2vt_measure('perimeter', {geometry}, {crs_text}, {ellipsoid_text}, {int(distance_unit)})",
-        "$x": f"x({geometry})",
-        "$y": f"y({geometry})",
+        "$x": f"q2vt_dollar_xy('x', {geometry})",
+        "$y": f"q2vt_dollar_xy('y', {geometry})",
         "$id": f'to_int("{ORIG_ID_FIELD}")',
     })
 

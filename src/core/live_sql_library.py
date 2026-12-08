@@ -79,6 +79,12 @@ END $$;
 CREATE OR REPLACE FUNCTION q2vt.sqrt(x double precision) RETURNS double precision
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT CASE WHEN x >= 0 THEN sqrt(x) END $$;
 
+-- exp() without PostgreSQL's overflow / underflow errors (QGIS gives inf / 0).
+CREATE OR REPLACE FUNCTION q2vt.exp(x double precision) RETURNS double precision
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+  SELECT CASE WHEN x > 709.78 THEN 'Infinity'::double precision WHEN x < -745 THEN 0.0 ELSE exp(x) END
+$$;
+
 CREATE OR REPLACE FUNCTION q2vt.ln(x double precision) RETURNS double precision
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT CASE WHEN x > 0 THEN ln(x) END $$;
 
@@ -99,7 +105,7 @@ LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT CASE WHEN x BETWEEN -1 AND 1 T
 CREATE OR REPLACE FUNCTION q2vt.scale_linear(v double precision, dmin double precision, dmax double precision,
     rmin double precision, rmax double precision) RETURNS double precision
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-  SELECT CASE WHEN dmin = dmax THEN NULL
+  SELECT CASE WHEN v IS NULL THEN NULL WHEN dmin = dmax THEN NULL
               WHEN v <= LEAST(dmin, dmax) AND dmin < dmax THEN rmin
               WHEN v >= GREATEST(dmin, dmax) AND dmin < dmax THEN rmax
               ELSE (rmax - rmin) / (dmax - dmin) * (LEAST(GREATEST(v, LEAST(dmin, dmax)), GREATEST(dmin, dmax)) - dmin) + rmin END
@@ -108,7 +114,7 @@ $$;
 CREATE OR REPLACE FUNCTION q2vt.scale_exp(v double precision, dmin double precision, dmax double precision,
     rmin double precision, rmax double precision, e double precision) RETURNS double precision
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-  SELECT CASE WHEN dmin = dmax OR e <= 0 THEN NULL
+  SELECT CASE WHEN v IS NULL THEN NULL WHEN dmin = dmax OR e <= 0 THEN NULL
               WHEN v <= dmin THEN rmin WHEN v >= dmax THEN rmax
               ELSE (rmax - rmin) * power((v - dmin) / (dmax - dmin), e) + rmin END
 $$;
@@ -116,7 +122,7 @@ $$;
 CREATE OR REPLACE FUNCTION q2vt.scale_exponential(v double precision, dmin double precision, dmax double precision,
     rmin double precision, rmax double precision, e double precision) RETURNS double precision
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-  SELECT CASE WHEN dmin = dmax OR e <= 0 THEN NULL
+  SELECT CASE WHEN v IS NULL THEN NULL WHEN dmin = dmax OR e <= 0 THEN NULL
               WHEN v <= dmin THEN rmin WHEN v >= dmax THEN rmax
               ELSE (rmax - rmin) / (power(e, dmax - dmin) - 1) * (power(e, v - dmin) - 1) + rmin END
 $$;
@@ -261,10 +267,24 @@ BEGIN
 EXCEPTION WHEN OTHERS THEN RETURN NULL;
 END $$;
 
-CREATE OR REPLACE FUNCTION q2vt.regexp_matches(t text, p text) RETURNS text[]
+-- The ~ operator: NULL (not an error) for a pattern PostgreSQL can't read.
+CREATE OR REPLACE FUNCTION q2vt.regexp_test(t text, p text) RETURNS boolean
 LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
 BEGIN
-  RETURN regexp_match(t, q2vt.re(p));
+  RETURN t ~ q2vt.re(p);
+EXCEPTION WHEN OTHERS THEN RETURN CASE WHEN t IS NOT NULL AND p IS NOT NULL THEN false END;
+END $$;
+
+-- The captured groups (none: an empty array), empty ones as "empty"; NULL
+-- if the pattern doesn't match.
+CREATE OR REPLACE FUNCTION q2vt.regexp_matches(t text, p text, empty text) RETURNS text[]
+LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
+DECLARE m text[];
+BEGIN
+  m := regexp_match(t, '(' || q2vt.re(p) || ')');
+  IF m IS NULL THEN RETURN NULL; END IF;
+  RETURN ARRAY(SELECT CASE WHEN COALESCE(e, '') = '' THEN empty ELSE e END
+               FROM unnest(m[2:]) WITH ORDINALITY AS u(e, o) ORDER BY o);
 EXCEPTION WHEN OTHERS THEN RETURN NULL;
 END $$;
 
@@ -273,7 +293,7 @@ CREATE OR REPLACE FUNCTION q2vt.format(f text, VARIADIC args text[]) RETURNS tex
 LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
 DECLARE i int;
 BEGIN
-  IF f IS NULL THEN RETURN NULL; END IF;
+  IF f IS NULL OR array_position(args, NULL) IS NOT NULL THEN RETURN NULL; END IF;
   FOR i IN REVERSE COALESCE(cardinality(args), 0) .. 1 LOOP
     f := replace(f, '%' || i, COALESCE(args[i], ''));
   END LOOP;
@@ -304,7 +324,8 @@ DECLARE v numeric; s text; whole text; frac text; neg boolean; out text := '';
 BEGIN
   IF x IS NULL OR x <> x THEN RETURN NULL; END IF;
   places := GREATEST(COALESCE(places, 0), 0);
-  v := round(x::numeric, places::int);
+  v := (sign(x) * floor(abs(x * power(10::double precision, places)) + 0.5))::numeric
+       / power(10::numeric, places::int);
   neg := v < 0;
   s := abs(v)::text;
   whole := split_part(s, '.', 1); frac := split_part(s, '.', 2);
@@ -333,12 +354,17 @@ BEGIN RETURN trim(t)::time; EXCEPTION WHEN OTHERS THEN RETURN NULL; END $$;
 
 CREATE OR REPLACE FUNCTION q2vt.make_date(y bigint, m bigint, d bigint) RETURNS date
 LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
-BEGIN RETURN make_date(y::int, m::int, d::int); EXCEPTION WHEN OTHERS THEN RETURN NULL; END $$;
+BEGIN
+  IF y NOT BETWEEN -4712 AND 294275 THEN RETURN NULL; END IF;
+  RETURN make_date(y::int, m::int, d::int);
+EXCEPTION WHEN OTHERS THEN RETURN NULL; END $$;
 
 CREATE OR REPLACE FUNCTION q2vt.make_datetime(y bigint, mo bigint, d bigint, h bigint, mi bigint, s double precision)
 RETURNS timestamp
 LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
-BEGIN RETURN make_timestamp(y::int, mo::int, d::int, h::int, mi::int, s);
+BEGIN
+  IF y NOT BETWEEN -4712 AND 294275 THEN RETURN NULL; END IF;
+  RETURN make_timestamp(y::int, mo::int, d::int, h::int, mi::int, s);
 EXCEPTION WHEN OTHERS THEN RETURN NULL; END $$;
 
 -- ---------------------------------------------------------------------
@@ -363,8 +389,9 @@ $$;
 
 CREATE OR REPLACE FUNCTION q2vt.string_to_array(t text, d text, empty text) RETURNS text[]
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-  SELECT ARRAY(SELECT CASE WHEN e = '' THEN empty ELSE e END
-               FROM unnest(string_to_array(t, d)) WITH ORDINALITY AS u(e, o) ORDER BY o)
+  SELECT CASE WHEN t IS NULL THEN NULL WHEN t = '' THEN ARRAY[empty]
+         ELSE ARRAY(SELECT CASE WHEN e = '' THEN empty ELSE e END
+                    FROM unnest(string_to_array(t, d)) WITH ORDINALITY AS u(e, o) ORDER BY o) END
 $$;
 
 -- ---------------------------------------------------------------------
@@ -377,8 +404,13 @@ CREATE OR REPLACE FUNCTION q2vt.color_rgba(r double precision, g double precisio
     a double precision) RETURNS text
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
   SELECT CASE WHEN r IS NULL OR g IS NULL OR b IS NULL OR a IS NULL THEN NULL
+              WHEN LEAST(r, g, b, a) < 0 OR GREATEST(r, g, b, a) > 255 THEN NULL
          ELSE concat_ws(',', q2vt.c8(r), q2vt.c8(g), q2vt.c8(b), q2vt.c8(a)) END
 $$;
+
+-- QGIS writes colours made without alpha as "r,g,b".
+CREATE OR REPLACE FUNCTION q2vt.rgb(t text) RETURNS text
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT regexp_replace(t, ',255$', '') $$;
 
 CREATE OR REPLACE FUNCTION q2vt.color_hsla(h double precision, s double precision, l double precision,
     a double precision) RETURNS text
@@ -469,20 +501,41 @@ LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
   FROM (SELECT q2vt.color_values(t) AS v) c
 $$;
 
-CREATE OR REPLACE FUNCTION q2vt.color_part(t text, part text) RETURNS double precision
+-- color_part(): whole numbers (QGIS 3) or, "exact", QColor's fractions
+-- (QGIS 4: its 16-bit HSV / HSL / CMYK values, as hueF() * 360...).
+CREATE OR REPLACE FUNCTION q2vt.color_part(t text, part text, exact boolean) RETURNS double precision
 LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
 DECLARE v int[]; r double precision; g double precision; b double precision;
         mx double precision; mn double precision; d double precision; h double precision;
+        k double precision;
 BEGIN
   v := q2vt.color_values(t);
   IF v IS NULL THEN RETURN NULL; END IF;
   r := v[1] / 255.0; g := v[2] / 255.0; b := v[3] / 255.0;
   mx := GREATEST(r, g, b); mn := LEAST(r, g, b); d := mx - mn;
   IF d = 0 THEN h := -1;
-  ELSIF mx = r THEN h := 60 * (((g - b) / d)::numeric % 6);
+  ELSIF mx = r THEN h := 60 * ((g - b) / d);
   ELSIF mx = g THEN h := 60 * ((b - r) / d + 2);
   ELSE h := 60 * ((r - g) / d + 4); END IF;
   IF h < 0 AND h <> -1 THEN h := h + 360; END IF;
+  IF exact THEN
+    k := LEAST(1 - r, 1 - g, 1 - b);
+    RETURN CASE lower(part)
+      WHEN 'red' THEN v[1] WHEN 'green' THEN v[2] WHEN 'blue' THEN v[3] WHEN 'alpha' THEN v[4]
+      WHEN 'hue' THEN CASE WHEN h < 0 THEN -1 ELSE round(h * 100) / 100 END
+      WHEN 'hsl_hue' THEN CASE WHEN h < 0 THEN -1 ELSE round(h * 100) / 100 END
+      WHEN 'saturation' THEN CASE WHEN d = 0 THEN 0 ELSE round(d / mx * 65535) / 655.35 END
+      WHEN 'value' THEN round(mx * 65535) / 655.35
+      WHEN 'hsl_saturation' THEN CASE WHEN d = 0 THEN 0
+        ELSE round(d / CASE WHEN (mx + mn) / 2 < 0.5 THEN mx + mn ELSE 2 - mx - mn END * 65535) / 655.35 END
+      WHEN 'lightness' THEN round((mx + mn) / 2 * 65535) / 655.35
+      WHEN 'cyan' THEN CASE WHEN k = 1 THEN 0 ELSE round((1 - r - k) / (1 - k) * 65535) / 655.35 END
+      WHEN 'magenta' THEN CASE WHEN k = 1 THEN 0 ELSE round((1 - g - k) / (1 - k) * 65535) / 655.35 END
+      WHEN 'yellow' THEN CASE WHEN k = 1 THEN 0 ELSE round((1 - b - k) / (1 - k) * 65535) / 655.35 END
+      WHEN 'black' THEN round(k * 65535) / 655.35
+      END;
+  END IF;
+  h := CASE WHEN h < 0 THEN h ELSE (h::numeric % 360)::double precision END;
   RETURN CASE lower(part)
     WHEN 'red' THEN v[1] WHEN 'green' THEN v[2] WHEN 'blue' THEN v[3] WHEN 'alpha' THEN v[4]
     WHEN 'hue' THEN CASE WHEN h < 0 THEN -1 ELSE round(h) END
@@ -498,6 +551,9 @@ BEGIN
     END;
 END $$;
 
+CREATE OR REPLACE FUNCTION q2vt.color_part(t text, part text) RETURNS double precision
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT q2vt.color_part(t, part, false) $$;
+
 CREATE OR REPLACE FUNCTION q2vt.set_color_part(t text, part text, x double precision) RETURNS text
 LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
 DECLARE v int[];
@@ -510,13 +566,13 @@ BEGIN
     WHEN 'blue' THEN v[3] := q2vt.c8(x);
     WHEN 'alpha' THEN v[4] := q2vt.c8(x);
     WHEN 'hue', 'saturation', 'value' THEN
-      RETURN q2vt.color_hsva(CASE WHEN lower(part) = 'hue' THEN x ELSE GREATEST(q2vt.color_part(t, 'hue'), 0) END,
-                             CASE WHEN lower(part) = 'saturation' THEN x ELSE q2vt.color_part(t, 'saturation') END,
-                             CASE WHEN lower(part) = 'value' THEN x ELSE q2vt.color_part(t, 'value') END, v[4]);
+      RETURN q2vt.color_hsva(CASE WHEN lower(part) = 'hue' THEN x ELSE GREATEST(q2vt.color_part(t, 'hue', true), 0) END,
+                             CASE WHEN lower(part) = 'saturation' THEN x ELSE q2vt.color_part(t, 'saturation', true) END,
+                             CASE WHEN lower(part) = 'value' THEN x ELSE q2vt.color_part(t, 'value', true) END, v[4]);
     WHEN 'lightness', 'hsl_hue', 'hsl_saturation' THEN
-      RETURN q2vt.color_hsla(CASE WHEN lower(part) = 'hsl_hue' THEN x ELSE GREATEST(q2vt.color_part(t, 'hsl_hue'), 0) END,
-                             CASE WHEN lower(part) = 'hsl_saturation' THEN x ELSE q2vt.color_part(t, 'hsl_saturation') END,
-                             CASE WHEN lower(part) = 'lightness' THEN x ELSE q2vt.color_part(t, 'lightness') END, v[4]);
+      RETURN q2vt.color_hsla(CASE WHEN lower(part) = 'hsl_hue' THEN x ELSE GREATEST(q2vt.color_part(t, 'hsl_hue', true), 0) END,
+                             CASE WHEN lower(part) = 'hsl_saturation' THEN x ELSE q2vt.color_part(t, 'hsl_saturation', true) END,
+                             CASE WHEN lower(part) = 'lightness' THEN x ELSE q2vt.color_part(t, 'lightness', true) END, v[4]);
     ELSE RETURN NULL;
   END CASE;
   RETURN concat_ws(',', v[1], v[2], v[3], v[4]);
@@ -562,6 +618,97 @@ LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
               WHEN GeometryType(g) = 'POINT' THEN ST_Y(g) ELSE ST_Y(ST_Centroid(g)) END
 $$;
 
+-- $x / $y: a point's, a multipoint's first point's; NULL for others.
+CREATE OR REPLACE FUNCTION q2vt.dollar_x(g geometry) RETURNS double precision
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+  SELECT CASE WHEN ST_GeometryType(g) IN ('ST_Point', 'ST_MultiPoint') AND NOT ST_IsEmpty(g) THEN ST_X(ST_GeometryN(g, 1)) END
+$$;
+
+CREATE OR REPLACE FUNCTION q2vt.dollar_y(g geometry) RETURNS double precision
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+  SELECT CASE WHEN ST_GeometryType(g) IN ('ST_Point', 'ST_MultiPoint') AND NOT ST_IsEmpty(g) THEN ST_Y(ST_GeometryN(g, 1)) END
+$$;
+
+CREATE OR REPLACE FUNCTION q2vt.dollar_z(g geometry) RETURNS double precision
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+  SELECT CASE WHEN ST_GeometryType(g) IN ('ST_Point', 'ST_MultiPoint') AND NOT ST_IsEmpty(g) THEN ST_Z(ST_GeometryN(g, 1)) END
+$$;
+
+-- line_substring(): a line's (a multiline's first line's) part between two
+-- distances along it: empty if they miss it, a line of one point if the
+-- start is past the end.
+CREATE OR REPLACE FUNCTION q2vt.line_substring(g geometry, a double precision, b double precision) RETURNS geometry
+LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
+DECLARE l geometry; len double precision; s double precision; e double precision;
+BEGIN
+  IF g IS NULL OR a IS NULL OR b IS NULL THEN RETURN NULL; END IF;
+  l := CASE ST_GeometryType(g) WHEN 'ST_LineString' THEN g WHEN 'ST_MultiLineString' THEN ST_GeometryN(g, 1) END;
+  IF l IS NULL OR ST_IsEmpty(l) THEN RETURN NULL; END IF;
+  len := ST_Length(l);
+  IF a > len OR b < 0 THEN RETURN ST_SetSRID('LINESTRING EMPTY'::geometry, ST_SRID(g)); END IF;
+  s := CASE WHEN len > 0 THEN LEAST(GREATEST(a / len, 0), 1) ELSE 0 END;
+  e := CASE WHEN len > 0 THEN LEAST(GREATEST(b / len, 0), 1) ELSE 0 END;
+  IF e <= s THEN
+    RETURN ST_MakeLine(ST_LineInterpolatePoint(l, s), ST_LineInterpolatePoint(l, s));
+  END IF;
+  RETURN ST_LineSubstring(l, s, e);
+EXCEPTION WHEN OTHERS THEN RETURN NULL; END $$;
+
+-- make_square(): the square of a diagonal.
+CREATE OR REPLACE FUNCTION q2vt.square(p1 geometry, p2 geometry) RETURNS geometry
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+  SELECT CASE WHEN num_nonnulls(x1, y1, x2, y2) = 4 THEN ST_SetSRID(ST_MakePolygon(ST_MakeLine(ARRAY[
+           ST_MakePoint(x1, y1), ST_MakePoint(cx + vy, cy - vx), ST_MakePoint(x2, y2),
+           ST_MakePoint(cx - vy, cy + vx), ST_MakePoint(x1, y1)])), ST_SRID(p1)) END
+  FROM (SELECT x1, y1, x2, y2, (x1 + x2) / 2 AS cx, (y1 + y2) / 2 AS cy, (x1 - x2) / 2 AS vx, (y1 - y2) / 2 AS vy
+        FROM (SELECT ST_X(p1) AS x1, ST_Y(p1) AS y1, ST_X(p2) AS x2, ST_Y(p2) AS y2) c) s
+  WHERE ST_GeometryType(p1) = 'ST_Point' AND ST_GeometryType(p2) = 'ST_Point'
+$$;
+
+-- make_rectangle_3points(): a side (p1 to p2) and a third point giving the
+-- other side's length: its distance to p2, or (projected) to the side's line.
+CREATE OR REPLACE FUNCTION q2vt.rectangle_3points(p1 geometry, p2 geometry, p3 geometry, projected boolean)
+RETURNS geometry LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+  SELECT CASE WHEN w IS NOT NULL THEN ST_SetSRID(ST_MakePolygon(ST_MakeLine(ARRAY[
+           ST_MakePoint(x1, y1), ST_MakePoint(x2, y2), ST_MakePoint(x2 - dy / len * w, y2 + dx / len * w),
+           ST_MakePoint(x1 - dy / len * w, y1 + dx / len * w), ST_MakePoint(x1, y1)])), ST_SRID(p1)) END
+  FROM (SELECT x1, y1, x2, y2, dx, dy, len,
+               sign(dx * (y3 - y1) - dy * (x3 - x1)) * CASE WHEN projected THEN abs(dx * (y3 - y1) - dy * (x3 - x1)) / len
+                                                            ELSE sqrt((x3 - x2) ^ 2 + (y3 - y2) ^ 2) END AS w
+        FROM (SELECT ST_X(p1) AS x1, ST_Y(p1) AS y1, ST_X(p2) AS x2, ST_Y(p2) AS y2, ST_X(p3) AS x3, ST_Y(p3) AS y3,
+                     ST_X(p2) - ST_X(p1) AS dx, ST_Y(p2) - ST_Y(p1) AS dy,
+                     sqrt((ST_X(p2) - ST_X(p1)) ^ 2 + (ST_Y(p2) - ST_Y(p1)) ^ 2) AS len) c
+        WHERE len > 0) s
+  WHERE ST_GeometryType(p1) = 'ST_Point' AND ST_GeometryType(p2) = 'ST_Point' AND ST_GeometryType(p3) = 'ST_Point'
+$$;
+
+-- make_regular_polygon(): n sides around a centre, the first vertex (or,
+-- circumscribed, the first side's middle) at a point, clockwise.
+CREATE OR REPLACE FUNCTION q2vt.regular_polygon(c geometry, r geometry, n bigint, circumscribed boolean)
+RETURNS geometry LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+  SELECT CASE WHEN ST_NPoints(l) > 2 THEN ST_SetSRID(ST_MakePolygon(ST_AddPoint(l, ST_StartPoint(l))), ST_SRID(c)) END
+  FROM (SELECT ST_MakeLine(ARRAY(
+          SELECT ST_MakePoint(ST_X(c) + d * sin(a0 + k * 2 * pi() / n), ST_Y(c) + d * cos(a0 + k * 2 * pi() / n))
+          FROM generate_series(0, n - 1) k ORDER BY k)) AS l
+        FROM (SELECT ST_Azimuth(c, r) - CASE WHEN circumscribed THEN pi() / n ELSE 0 END AS a0,
+                     ST_Distance(c, r) / CASE WHEN circumscribed THEN cos(pi() / n) ELSE 1 END AS d) s
+        WHERE a0 IS NOT NULL AND d IS NOT NULL) p
+  WHERE n > 2 AND n <= 100000 AND ST_GeometryType(c) = 'ST_Point' AND ST_GeometryType(r) = 'ST_Point'
+$$;
+
+-- The bounding box, as a polygon (a point's too, as QGIS makes it).
+CREATE OR REPLACE FUNCTION q2vt.bounds(g geometry) RETURNS geometry
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+  SELECT CASE WHEN g IS NULL OR ST_IsEmpty(g) THEN NULL
+              ELSE ST_MakeEnvelope(ST_XMin(g), ST_YMin(g), ST_XMax(g), ST_YMax(g), ST_SRID(g)) END
+$$;
+
+-- The bounding box's centre: where rotate() and scale() turn by default.
+CREATE OR REPLACE FUNCTION q2vt.bounds_center(g geometry) RETURNS geometry
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+  SELECT ST_SetSRID(ST_MakePoint((ST_XMin(g) + ST_XMax(g)) / 2, (ST_YMin(g) + ST_YMax(g)) / 2), ST_SRID(g))
+$$;
+
 CREATE OR REPLACE FUNCTION q2vt.centroid(g geometry) RETURNS geometry
 LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
 BEGIN RETURN ST_Centroid(g); EXCEPTION WHEN OTHERS THEN RETURN NULL; END $$;
@@ -582,17 +729,24 @@ BEGIN
   IF g IS NULL OR ST_IsEmpty(g) OR ST_Dimension(g) <> 2 THEN RETURN NULL; END IF;
   FOR part IN SELECT (ST_Dump(g)).geom LOOP
     IF ST_Dimension(part) = 2 AND NOT ST_IsEmpty(part) THEN
-      c := ST_MaximumInscribedCircle(part, GREATEST(tolerance, 1e-9));
+      c := ST_MaximumInscribedCircle(part);
       IF c.radius > best_r THEN best_r := c.radius; best := c.center; END IF;
     END IF;
   END LOOP;
+  part := ST_Centroid(g);
+  IF ST_Contains(g, part) AND ST_Distance(part, ST_Boundary(g)) >= best_r - GREATEST(tolerance, 0) THEN
+    RETURN part;
+  END IF;
   RETURN best;
 EXCEPTION WHEN OTHERS THEN RETURN ST_PointOnSurface(g);
 END $$;
 
 CREATE OR REPLACE FUNCTION q2vt.boundary(g geometry) RETURNS geometry
 LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
-BEGIN RETURN ST_Boundary(g); EXCEPTION WHEN OTHERS THEN RETURN NULL; END $$;
+BEGIN
+  IF ST_Dimension(g) = 0 THEN RETURN NULL; END IF;
+  RETURN ST_Boundary(g);
+EXCEPTION WHEN OTHERS THEN RETURN NULL; END $$;
 
 CREATE OR REPLACE FUNCTION q2vt.buffer(g geometry, d double precision, segments bigint) RETURNS geometry
 LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
@@ -614,16 +768,24 @@ EXCEPTION WHEN OTHERS THEN RETURN NULL; END $$;
 
 CREATE OR REPLACE FUNCTION q2vt.intersection(a geometry, b geometry) RETURNS geometry
 LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
-BEGIN RETURN ST_Intersection(a, b);
-EXCEPTION WHEN OTHERS THEN
-  BEGIN RETURN ST_Intersection(ST_MakeValid(a), ST_MakeValid(b)); EXCEPTION WHEN OTHERS THEN RETURN NULL; END;
+DECLARE r geometry;
+BEGIN
+  BEGIN r := ST_Intersection(a, b);
+  EXCEPTION WHEN OTHERS THEN
+    BEGIN r := ST_Intersection(ST_MakeValid(a), ST_MakeValid(b)); EXCEPTION WHEN OTHERS THEN RETURN NULL; END;
+  END;
+  RETURN CASE WHEN ST_IsEmpty(r) THEN NULL ELSE r END;
 END $$;
 
 CREATE OR REPLACE FUNCTION q2vt.difference(a geometry, b geometry) RETURNS geometry
 LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
-BEGIN RETURN ST_Difference(a, b);
-EXCEPTION WHEN OTHERS THEN
-  BEGIN RETURN ST_Difference(ST_MakeValid(a), ST_MakeValid(b)); EXCEPTION WHEN OTHERS THEN RETURN NULL; END;
+DECLARE r geometry;
+BEGIN
+  BEGIN r := ST_Difference(a, b);
+  EXCEPTION WHEN OTHERS THEN
+    BEGIN r := ST_Difference(ST_MakeValid(a), ST_MakeValid(b)); EXCEPTION WHEN OTHERS THEN RETURN NULL; END;
+  END;
+  RETURN r;
 END $$;
 
 CREATE OR REPLACE FUNCTION q2vt.transform(g geometry, srid int) RETURNS geometry
@@ -637,9 +799,14 @@ BEGIN RETURN ST_GeomFromText(t); EXCEPTION WHEN OTHERS THEN RETURN NULL; END $$;
 -- WKT as QGIS writes it: "LineString (0 0, 1 1)".
 CREATE OR REPLACE FUNCTION q2vt.geom_to_wkt(g geometry, places bigint) RETURNS text
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-  SELECT replace(regexp_replace(regexp_replace(ST_AsText(g, places::int),
-    '(MULTIPOLYGON|MULTILINESTRING|MULTIPOINT|POLYGON|LINESTRING|POINT|GEOMETRYCOLLECTION)\s*',
-    '\1 ', 'g'), '(\S)\(', '\1 (', 'g'), ',', ', ')
+  SELECT regexp_replace(regexp_replace(
+           replace(replace(replace(replace(replace(replace(replace(
+             regexp_replace(regexp_replace(ST_AsText(g, places::int), '\s*([(),])\s*', '\1', 'g'),
+                            '^([A-Z]+)\s+(ZM|Z|M)\s*', '\1 \2 '),
+             'MULTIPOLYGON', 'MultiPolygon'), 'MULTILINESTRING', 'MultiLineString'), 'MULTIPOINT', 'MultiPoint'),
+             'GEOMETRYCOLLECTION', 'GeometryCollection'), 'POLYGON', 'Polygon'), 'LINESTRING', 'LineString'),
+             'POINT', 'Point'),
+           '([^)]),', '\1, ', 'g'), '([A-Za-z]+)\(', '\1 (', 'g')
 $$;
 
 CREATE OR REPLACE FUNCTION q2vt.make_line(points geometry[]) RETURNS geometry
@@ -659,7 +826,7 @@ $$;
 
 CREATE OR REPLACE FUNCTION q2vt.is_closed(g geometry) RETURNS boolean
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-  SELECT CASE WHEN ST_Dimension(g) = 1 THEN ST_IsClosed(g) END
+  SELECT CASE WHEN GeometryType(g) = 'LINESTRING' THEN ST_IsClosed(g) END
 $$;
 
 -- Vertices of any geometry, in order (1-based; negative from the end).
@@ -801,7 +968,10 @@ END $$;
 
 CREATE OR REPLACE FUNCTION q2vt.azimuth(a geometry, b geometry) RETURNS double precision
 LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
-BEGIN RETURN ST_Azimuth(a, b); EXCEPTION WHEN OTHERS THEN RETURN NULL; END $$;
+BEGIN
+  IF a IS NULL OR b IS NULL THEN RETURN NULL; END IF;
+  RETURN COALESCE(ST_Azimuth(a, b), 0);
+EXCEPTION WHEN OTHERS THEN RETURN NULL; END $$;
 
 CREATE OR REPLACE FUNCTION q2vt.geometry_type(g geometry) RETURNS text
 LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
@@ -819,7 +989,7 @@ LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
   SELECT ST_Collect(s.geom ORDER BY s.path) FROM ST_DumpSegments(g) AS s
 $$;
 
-CREATE OR REPLACE FUNCTION q2vt.extend(g geometry, s double precision, e double precision) RETURNS geometry
+CREATE OR REPLACE FUNCTION q2vt.extend_line(g geometry, s double precision, e double precision) RETURNS geometry
 LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
 DECLARE n int; a double precision; b double precision;
 BEGIN
@@ -832,11 +1002,25 @@ BEGIN
 EXCEPTION WHEN OTHERS THEN RETURN NULL;
 END $$;
 
+CREATE OR REPLACE FUNCTION q2vt.extend(g geometry, s double precision, e double precision) RETURNS geometry
+LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+  SELECT CASE WHEN GeometryType(g) = 'LINESTRING' THEN q2vt.extend_line(g, s, e)
+              WHEN GeometryType(g) = 'MULTILINESTRING' THEN
+                (SELECT ST_Multi(ST_Collect(q2vt.extend_line(d.geom, s, e) ORDER BY d.path)) FROM ST_Dump(g) d) END
+$$;
+
 CREATE OR REPLACE FUNCTION q2vt.main_angle(g geometry) RETURNS double precision
 LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
 DECLARE r geometry; a geometry; b geometry; c geometry; ang double precision;
 BEGIN
-  r := ST_ExteriorRing(ST_OrientedEnvelope(g));
+  IF g IS NULL OR ST_IsEmpty(g) THEN RETURN NULL; END IF;
+  r := ST_OrientedEnvelope(g);
+  IF GeometryType(r) = 'POINT' THEN RETURN 0; END IF;
+  IF GeometryType(r) = 'LINESTRING' THEN
+    ang := degrees(q2vt.line_angle(ST_StartPoint(r), ST_EndPoint(r)));
+    RETURN CASE WHEN ang >= 180 THEN ang - 180 ELSE ang END;
+  END IF;
+  r := ST_ExteriorRing(r);
   a := ST_PointN(r, 1); b := ST_PointN(r, 2); c := ST_PointN(r, 3);
   IF ST_Distance(a, b) >= ST_Distance(b, c) THEN ang := q2vt.line_angle(a, b);
   ELSE ang := q2vt.line_angle(b, c); END IF;

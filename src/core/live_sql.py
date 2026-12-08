@@ -54,8 +54,9 @@ from .html_label import RichFields, sql_base, sql_fonts
 from .live_sql_library import library_sql
 from .pg_expression import (
     BOOL, DATE, DATETIME, GEOM, INT, NULL, REAL, TEXT, TIME,
-    NotTranslatable, PgCompiler, Sql, quote_ident, quote_literal,
+    NotTranslatable, PgCompiler, Sql, measure_spec, quote_ident, quote_literal,
 )
+from .source_geometry import reads_source_geometry
 
 # The style metadata key describing the live tile layers (the viewers draw
 # them from the live tile server when one is set).
@@ -179,6 +180,18 @@ class LiveLayer:
             return False
 
 
+def _rule_expressions(grp) -> List[str]:
+    """A rule group's own expressions (rules_exporter.group_expressions
+    but its geometry expression): its order, filters and values."""
+    expressions = [clause[0] for clause in grp.order_by]
+    for member in grp.members:
+        if member.filter_expression:
+            expressions.append(member.filter_expression)
+        expressions.extend(expr for _, expr, _ in member.expression_fields
+                           if isinstance(expr, str) and expr.strip())
+    return expressions
+
+
 @dataclass
 class _Dataset:
     """One rule dataset's live SQL: its function and tiled columns."""
@@ -208,6 +221,10 @@ class LiveSqlWriter:
         self.style = style
         self.style_text = str(style)
         self.static_reasons: Dict[str, str] = {}
+        # The layer being written: its measure (RuleGroup.measure) and
+        # whether its rules read the feature's own geometry.
+        self._measure = None
+        self._reads_source = False
         # HTML labels (html_label.py): {dataset: {field: BaseFormat}},
         # {dataset: {field: slots}}, {dataset: families}.
         self.html_labels, self.html_slots, self.html_families = html or ({}, {}, {})
@@ -272,6 +289,11 @@ class LiveSqlWriter:
         # PostgreSQL's 63-character names.
         digest = hashlib.md5(layer.layer_id.encode("utf-8"), usedforsecurity=False).hexdigest()[:8]
         base = f"{self.schema}.{quote_ident('base_' + _slug(layer.name)[:40] + '_' + digest)}"
+        # How the rules' own expressions read the feature (source_geometry):
+        # whole, in its layer's CRS, measured as the project measures.
+        self._measure = groups[0].measure if groups else None
+        self._reads_source = any(reads_source_geometry(expression) for grp in groups
+                                 for expression in _rule_expressions(grp))
         parts = [self._base_function(layer, base)]
         sets: List[_Dataset] = []
         for grp in groups:
@@ -298,7 +320,9 @@ class LiveSqlWriter:
         fields[_BIGGEST] = ("b.q2vt_biggest", INT)
         variables = {"id": Sql("b.q2vt_rank", REAL)}
         constants = {k: v for k, v in layer.variables.items() if k not in ("geometry", "feature", "id")}
-        return PgCompiler(fields, "b.geom", 3857, variables, layer.value_maps, constants)
+        source = Sql("b.q2vt_source", GEOM, layer.srid) if self._reads_source else None
+        return PgCompiler(fields, "b.geom", 3857, variables, layer.value_maps, constants,
+                          source=source, measure=measure_spec(self._measure) if self._measure else None)
 
     def _base_function(self, layer: LiveLayer, base: str) -> str:
         """The layer's base rows over an area (EPSG:3857), as phases 1-2 make them."""
@@ -322,6 +346,11 @@ class LiveSqlWriter:
             else f", t.{quote_ident(n)}::text AS {quote_ident(n)}" for n, k in own)
         types = "".join(f", {quote_ident(n)} {_KIND_PG.get(k, 'text')}" for n, k in own)
         out = "".join(f", p.{quote_ident(n)}" for n, _ in own)
+        # The feature as QGIS reads it (whole, in its CRS), if a rule reads it.
+        reads = self._reads_source
+        source_type = ", q2vt_source geometry" if reads else ""
+        source_in = f", ST_SetSRID(t.{g}, {layer.srid}) AS q2vt_source" if reads else ""
+        source_out = ", p.q2vt_source" if reads else ""
         subset = f" AND ({layer.subset})" if layer.subset else ""
         dim = layer.family
         size = {0: "0", 1: "ST_Length(p.part)", 2: "ST_Area(p.part)"}[dim]
@@ -329,10 +358,10 @@ class LiveSqlWriter:
         return f"""
 -- Base rows of the "{layer.name}" layer: repaired, in EPSG:3857, in parts.
 CREATE OR REPLACE FUNCTION {base}(area geometry)
-RETURNS TABLE ({quote_ident(_ORIG_ID)} text, q2vt_rank double precision, q2vt_part integer, q2vt_biggest bigint{types}, geom geometry)
+RETURNS TABLE ({quote_ident(_ORIG_ID)} text, q2vt_rank double precision, q2vt_part integer, q2vt_biggest bigint{types}{source_type}, geom geometry)
 LANGUAGE sql STABLE PARALLEL SAFE AS $f$
   WITH s AS (
-    SELECT {key} AS q2vt_key, {rank} AS q2vt_rank{select},
+    SELECT {key} AS q2vt_key, {rank} AS q2vt_rank{select}{source_in},
            q2vt.base_geometry(t.{g}, {layer.srid}, {dim}) AS geom
     FROM {layer.relation} t
     WHERE t.{g} && q2vt.area_in(area, {layer.srid}){subset}
@@ -341,7 +370,7 @@ LANGUAGE sql STABLE PARALLEL SAFE AS $f$
     FROM s CROSS JOIN LATERAL ST_Dump(s.geom) d
   )
   SELECT p.q2vt_key, p.q2vt_rank, p.part_no,
-         (row_number() OVER (PARTITION BY p.q2vt_key ORDER BY {size} DESC, p.part_no) = 1)::int::bigint{out},
+         (row_number() OVER (PARTITION BY p.q2vt_key ORDER BY {size} DESC, p.part_no) = 1)::int::bigint{out}{source_out},
          {simplify}
   FROM p
 $f$;
@@ -378,7 +407,7 @@ $f$;
         fonts = json.dumps(sql_fonts(set(self.html_families.get(grp.output_dataset, set()))
                                      | {b.family for b in html.values()}), ensure_ascii=False)
 
-        geometry = compiler.compile(grp.geometry_expression)
+        geometry = compiler.compile_on_parts(grp.geometry_expression)
         if geometry.kind not in (GEOM, NULL):
             raise NotTranslatable("a geometry expression giving no geometry")
         geom_sql = geometry.sql if geometry.kind == GEOM else "NULL::geometry"
