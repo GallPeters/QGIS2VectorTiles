@@ -2,7 +2,7 @@
 
 <div align="center">
 
-<img width="70" alt="icon" src="https://github.com/user-attachments/assets/e1f0e64b-6850-4ae5-b3c0-2ce2fca5580e" />
+<img width="70" alt="icon" src="icon.png" />
 
 # QGIS2VectorTiles
 
