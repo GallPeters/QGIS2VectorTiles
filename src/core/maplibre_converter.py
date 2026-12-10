@@ -4794,7 +4794,9 @@ class QgisMapLibreStyleExporter:
             "icon-allow-overlap": IconPropertyExtractor.get_icon_allow_overlap(),
             "icon-ignore-placement": IconPropertyExtractor.get_icon_ignore_placement(),
             "icon-keep-upright": IconPropertyExtractor.get_icon_keep_upright(),
-            "icon-offset": IconPropertyExtractor.get_icon_offset(background),
+            # A fitted shape's offset is in its padding (_label_shape).
+            "icon-offset": [0, 0] if shape is not None and text_fit
+            else IconPropertyExtractor.get_icon_offset(background),
         })
 
         try:
@@ -4854,9 +4856,18 @@ class QgisMapLibreStyleExporter:
         name = self._register_sprite(shape, "label_bg")
         if fixed:
             return name, None, None, None
-        margin_x = max(px(size.width(), background.sizeUnit(), 2.0), 0.0)
-        margin_y = max(px(size.height(), background.sizeUnit(), 2.0), 0.0)
-        padding = [margin_y, margin_x, margin_y, margin_x]
+        # A negative size draws the shape smaller than the text, as QGIS
+        # does (a box that leaves a label's first line sticking out above
+        # it). MapLibre places a fitted icon by the text and this padding
+        # only, never by icon-offset: QGIS's offset (y down) moves the
+        # padding's sides instead.
+        margin_x = px(size.width(), background.sizeUnit(), 2.0)
+        margin_y = px(size.height(), background.sizeUnit(), 2.0)
+        offset = background.offset()
+        dx = px(offset.x(), background.offsetUnit())
+        dy = px(offset.y(), background.offsetUnit())
+        padding = [round(margin_y - dy, 2), round(margin_x + dx, 2),
+                   round(margin_y + dy, 2), round(margin_x - dx, 2)]
         return name, "both", padding, None
 
     def _apply_placement(self, layer_def: dict, label_settings: QgsPalLayerSettings, background,

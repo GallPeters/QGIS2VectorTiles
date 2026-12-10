@@ -81,7 +81,7 @@ def lay_out(folder: str) -> None:
     """The web map's files around the export, as the plugin's server lays
     them out (the background: the project's colour)."""
     viewer = os.path.join(REPO, "resources", "viewer")
-    for name in ("ml", "ol"):
+    for name in ("ml",):
         target = os.path.join(folder, name)
         if os.path.exists(target):
             shutil.rmtree(target)

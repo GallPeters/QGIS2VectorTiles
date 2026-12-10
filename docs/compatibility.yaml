@@ -1,4 +1,4 @@
-# QGIS to MapLibre property compatibility map (QGIS2VectorTiles v4.6).
+# QGIS to MapLibre property compatibility map (QGIS2VectorTiles v4.7).
 #
 # Rendered by assets/guide.js on compatibility.html. Each property:
 #   qgis_prop      the QGIS setting, as named in the QGIS interface
@@ -583,7 +583,7 @@ categories:
         maplibre_prop: "icon-image, icon-text-fit"
         supported: "Partial"
         data_driven: "No"
-        notes: "Rectangles (with rounded corners) and ellipses are drawn around the label with the background's fill symbol, every layer of it (fills and outlines, as QGIS draws them), and its buffer size, or at a fixed size. Squares and circles are drawn as rectangles and ellipses (a stretched icon can't keep its proportions). SVG backgrounds are drawn in their fill and stroke colours, stretched around the text."
+        notes: "Rectangles (with rounded corners) and ellipses are drawn around the label with the background's fill symbol, every layer of it (fills and outlines, as QGIS draws them), and its buffer size (a negative size draws it smaller than the text, as QGIS does) and offset, or at a fixed size. Squares and circles are drawn as rectangles and ellipses (a stretched icon can't keep its proportions). SVG backgrounds are drawn in their fill and stroke colours, stretched around the text."
       - qgis_prop: "Shadow"
         maplibre_prop: "N/A"
         supported: "No"
