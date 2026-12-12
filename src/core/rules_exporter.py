@@ -287,6 +287,21 @@ _GDAL_MEMORY_INPUT_MAX = 256 * 1024 * 1024
 # _OGR_OUTPUT) of an OGR layer geometry type, linear and single.
 _OGR_FAMILY = {ogr.wkbPolygon: 0, ogr.wkbLineString: 1, ogr.wkbPoint: 2}
 
+# Single type of a linear, flat OGR multi type. The GDAL Python bindings have
+# no GT_GetSingle (OGR_GT_GetSingle is C only), so it is mapped here.
+_OGR_SINGLE = {
+    ogr.wkbMultiPolygon: ogr.wkbPolygon,
+    ogr.wkbMultiLineString: ogr.wkbLineString,
+    ogr.wkbMultiPoint: ogr.wkbPoint,
+}
+
+
+def _ogr_family(geom_type):
+    """_OGR_FAMILY value of an OGR geometry type, None if it has none."""
+    linear = ogr.GT_GetLinear(ogr.GT_Flatten(geom_type))
+    return _OGR_FAMILY.get(_OGR_SINGLE.get(linear, linear))
+
+
 # GDAL drivers without SQL of their own: attribute filters (QGIS subset
 # filters) are OGR SQL conditions in them (see _gdal_open_source).
 _OGR_SQL_FILTER_DRIVERS = frozenset({
@@ -2091,7 +2106,7 @@ class RulesExporter:
         if opened is None:
             return None
         ds, layer, size, subset = opened
-        family = _OGR_FAMILY.get(ogr.GT_GetSingle(ogr.GT_GetLinear(ogr.GT_Flatten(layer.GetGeomType()))))
+        family = _ogr_family(layer.GetGeomType())
         select = self._gdal_base_columns(layer, src.required_fields)
         if family is None or select is None:
             return None
